@@ -57,6 +57,12 @@ impl Projection {
         Self { cam, k, half_w: w as f32 * 0.5, half_h: h as f32 * 0.5, aspect }
     }
 
+    /// (k, half width, half height, cell aspect): [`Projection::ray`]'s
+    /// terms, for the GPU renderer.
+    pub fn shader_params(&self) -> [f32; 4] {
+        [self.k, self.half_w, self.half_h, self.aspect]
+    }
+
     /// The angle a pixel spans, radians (its taller side: cells are taller
     /// than wide), for [`TraceSettings::pixel_angle`].
     pub fn pixel_angle(&self) -> f32 {
@@ -92,8 +98,16 @@ pub const NO_HIT: u8 = u8::MAX - 1;
 /// id of the first surface the centre ray hit (`INFINITY` / [`NO_HIT`] if none).
 pub struct FrameView<'a> {
     pub radiance: &'a [f32],
+    /// Display luminance 0..=1 per cell, when the renderer tone-mapped it
+    /// already (the GPU's text stream; `radiance` is then empty).
+    pub lum: Option<&'a [f32]>,
+    /// The ramp level of each cell's glyph, from the same renderer as `lum`.
+    pub glyphs: Option<&'a [u8]>,
     pub depth: &'a [f32],
     pub ids: &'a [u8],
+    /// Per cell, how the dynamic lights tint it ([`crate::color::pack_tint`]);
+    /// empty without dynamic lights.
+    pub tint: &'a [u32],
     pub proj: Projection,
 }
 
@@ -103,6 +117,7 @@ pub struct Renderer {
     buf: Vec<f32>,
     depth: Vec<f32>,
     ids: Vec<u8>,
+    tint: Vec<u32>,
     proj: Option<Projection>,
     frame: u64,
     /// Per-frame lookup tables ([`lut`]): solids per screen tile, and solids
@@ -143,30 +158,44 @@ impl Renderer {
         let tiles = &self.tiles;
         self.shadows.build(scene);
         let shadows = &self.shadows;
+        let tinted = !scene.dyn_lights.is_empty();
+        self.tint.clear();
+        if tinted {
+            self.tint.resize(w * h, 0);
+        }
+        // (an empty tint buffer gives every row an empty chunk)
+        let tint_rows: Vec<&mut [u32]> = if tinted { self.tint.chunks_mut(w).collect() } else { (0..h).map(|_| &mut [][..]).collect() };
 
         // Rows in parallel natively; the browser build has one thread.
         #[cfg(not(target_arch = "wasm32"))]
-        let rows = self.buf.par_chunks_mut(w).zip(self.depth.par_chunks_mut(w)).zip(self.ids.par_chunks_mut(w));
+        let rows = self.buf.par_chunks_mut(w).zip(self.depth.par_chunks_mut(w)).zip(self.ids.par_chunks_mut(w)).zip(tint_rows);
         #[cfg(target_arch = "wasm32")]
-        let rows = self.buf.chunks_mut(w).zip(self.depth.chunks_mut(w)).zip(self.ids.chunks_mut(w));
+        let rows = self.buf.chunks_mut(w).zip(self.depth.chunks_mut(w)).zip(self.ids.chunks_mut(w)).zip(tint_rows);
         rows.enumerate()
-            .for_each(|(y, ((row, drow), irow))| {
+            .for_each(|(y, (((row, drow), irow), trow))| {
                 let mut rng = fastrand::Rng::with_seed(seed(frame, y));
                 let tile_row = &tiles[(y / TILE) * tx..(y / TILE + 1) * tx];
                 for (x, out) in row.iter_mut().enumerate() {
                     let allowed = tile_row[x / TILE];
                     let mut sum = 0.0;
+                    let mut tsum = [0.0f32; 4];
                     for s in 0..spp {
                         // First sample through the pixel centre, which also fills the G-buffer.
                         let (jx, jy) = if s == 0 { (0.5, 0.5) } else { (rng.f32(), rng.f32()) };
                         let rd = proj.ray(x as f32 + jx, y as f32 + jy);
-                        let (l, hit) = trace::radiance_primary(scene, origin, rd, &mut rng, &ts, allowed, Some(shadows));
+                        let (l, hit, t) = trace::radiance_primary(scene, origin, rd, &mut rng, &ts, allowed, Some(shadows));
                         if s == 0 {
                             (drow[x], irow[x]) = hit.map_or((f32::INFINITY, NO_HIT), |h| (h.t, h.id));
                         }
                         sum += l;
+                        for k in 0..4 {
+                            tsum[k] += t[k];
+                        }
                     }
                     *out = sum * inv_spp;
+                    if let Some(slot) = trow.get_mut(x) {
+                        *slot = crate::color::pack_tint(tsum, sum);
+                    }
                 }
             });
         &self.buf
@@ -174,7 +203,226 @@ impl Renderer {
 
     /// The last rendered frame with its G-buffer.
     pub fn view(&self) -> Option<FrameView<'_>> {
-        Some(FrameView { radiance: &self.buf, depth: &self.depth, ids: &self.ids, proj: self.proj? })
+        Some(FrameView { radiance: &self.buf, lum: None, glyphs: None, depth: &self.depth, ids: &self.ids, tint: &self.tint, proj: self.proj? })
+    }
+}
+
+/// The renderer a frame loop uses: the GPU (Space heater, with the `gpu`
+/// feature) when it is wanted, present and covers the scene; the CPU
+/// otherwise, frame by frame. A GPU that fails a frame is dropped for good.
+pub struct AnyRenderer {
+    cpu: Renderer,
+    #[cfg(feature = "gpu")]
+    gpu: Option<crate::gpu::GpuRenderer>,
+    /// Why the GPU isn't in use (wanted, but none, or failed).
+    gpu_problem: Option<String>,
+    /// Why discrete pixels last couldn't be presented straight to the window.
+    present_problem: Option<String>,
+    on_gpu: bool,
+    /// Render on the GPU (Space heater on). The GPU itself can stay open
+    /// with it off, still presenting to a window it took.
+    use_gpu: bool,
+}
+
+impl AnyRenderer {
+    /// `want_gpu`: try the GPU (Space heater).
+    pub fn new(want_gpu: bool) -> Self {
+        let mut r = Self {
+            cpu: Renderer::new(),
+            #[cfg(feature = "gpu")]
+            gpu: None,
+            gpu_problem: None,
+            present_problem: None,
+            on_gpu: false,
+            use_gpu: false,
+        };
+        r.set_want_gpu(want_gpu);
+        r
+    }
+
+    /// Turn the GPU renderer on or off (a preview's settings changed). On
+    /// opens the GPU if it isn't yet; off keeps it open, so a window it
+    /// presents to stays its own (Windows wouldn't show GDI's drawing in it
+    /// again), but renders on the CPU.
+    pub fn set_want_gpu(&mut self, want_gpu: bool) {
+        self.use_gpu = want_gpu;
+        #[cfg(feature = "gpu")]
+        let open = self.gpu.is_some();
+        #[cfg(not(feature = "gpu"))]
+        let open = false;
+        let r = self;
+        if want_gpu && !open {
+            #[cfg(feature = "gpu")]
+            match crate::gpu::GpuRenderer::new() {
+                Ok(g) => r.gpu = Some(g),
+                Err(e) => r.gpu_problem = Some(e),
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                r.gpu_problem = Some("this build has no GPU renderer (build with --features gpu)".into());
+            }
+        }
+    }
+
+    /// The GPU in use, if any.
+    pub fn gpu_name(&self) -> Option<&str> {
+        #[cfg(feature = "gpu")]
+        return self.gpu.as_ref().filter(|_| self.use_gpu).map(|g| g.name.as_str());
+        #[cfg(not(feature = "gpu"))]
+        None
+    }
+
+    /// Why a wanted GPU isn't in use.
+    pub fn gpu_problem(&self) -> Option<&str> {
+        self.gpu_problem.as_deref()
+    }
+
+    /// Whether the GPU is in use and covers `scene` (the next frame would
+    /// come from it).
+    pub fn can_gpu(&self, scene: &Scene) -> bool {
+        #[cfg(feature = "gpu")]
+        return self.use_gpu && self.gpu.is_some() && crate::gpu::supports(scene);
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = scene;
+            false
+        }
+    }
+
+    /// Discrete pixels straight to the window (attached first with
+    /// [`AnyRenderer::attach_window`]): what `shown` says (the scene traced
+    /// on the GPU, coloured by `palette` there and shifted by `shift`
+    /// pixels; the last traced picture again with the halo redrawn; or a
+    /// frame the CPU drew), with `halo` over the pixels and `overlays`
+    /// (what the CPU drew: at most two rectangles of screen pixels) on top.
+    /// `false` (nothing shown) when the GPU can't.
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_window(
+        &mut self,
+        shown: crate::gpu::Shown<'_>,
+        rs: &RenderSettings,
+        exposure: f32,
+        palette: &crate::overlay::PixelPalette,
+        shift: (i32, i32),
+        overlays: &[crate::gpu::Overlay<'_>],
+        halo: Option<&crate::overlay::HaloLines>,
+    ) -> bool {
+        let traced = matches!(shown, crate::gpu::Shown::Traced(_));
+        if traced {
+            self.on_gpu = false;
+        }
+        let use_gpu = self.use_gpu;
+        let ok = |s: &crate::gpu::Shown<'_>| match s {
+            crate::gpu::Shown::Traced(scene) => use_gpu && crate::gpu::supports(scene),
+            _ => true,
+        };
+        let Some(g) = self.gpu.as_mut().filter(|g| g.presenting_to().is_some() && ok(&shown)) else {
+            return false;
+        };
+        match g.present(shown, rs, exposure, palette, shift, overlays, halo) {
+            Ok(()) => {
+                if traced {
+                    self.on_gpu = true;
+                }
+                self.present_problem = None;
+                true
+            }
+            Err(e) => {
+                self.present_problem = Some(e);
+                g.detach();
+                false
+            }
+        }
+    }
+
+    /// Take over window `hwnd` for [`AnyRenderer::present_window`] ahead of
+    /// the frame (making the swapchain takes a while the first time, which
+    /// shouldn't count as rendering). `false` if the GPU can't present.
+    pub fn attach_window(&mut self, scene: &Scene, hwnd: isize, hinstance: isize, (w, h): (u32, u32)) -> bool {
+        #[cfg(all(feature = "gpu", windows))]
+        if let Some(g) = self.gpu.as_mut().filter(|g| self.use_gpu && g.can_present() && crate::gpu::supports(scene)) {
+            return match g.attach(hwnd, hinstance, w, h) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.present_problem = Some(e);
+                    false
+                }
+            };
+        }
+        let _ = (scene, hwnd, hinstance, w, h);
+        false
+    }
+
+    /// Hand the window back from the GPU (no-op if it doesn't have it).
+    /// `true` if it did: the window's picture must be drawn again.
+    pub fn release_window(&mut self) -> bool {
+        #[cfg(feature = "gpu")]
+        if let Some(g) = self.gpu.as_mut()
+            && g.presenting_to().is_some()
+        {
+            g.detach();
+            return true;
+        }
+        false
+    }
+
+    /// Whether the GPU presents to a window right now.
+    pub fn presenting(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        return self.gpu.as_ref().is_some_and(|g| g.presenting_to().is_some());
+        #[cfg(not(feature = "gpu"))]
+        false
+    }
+
+    /// Why discrete pixels last couldn't go straight to the window.
+    pub fn present_problem(&self) -> Option<&str> {
+        self.present_problem.as_deref()
+    }
+
+    /// Seconds the last frame waited for the GPU (0 for a CPU frame): idle
+    /// CPU time, for pacing by a CPU budget.
+    pub fn gpu_wait(&self) -> f32 {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu {
+            return self.gpu.as_ref().map_or(0.0, |g| g.last_wait());
+        }
+        0.0
+    }
+
+    /// Whether the last frame came from the GPU.
+    pub fn on_gpu(&self) -> bool {
+        self.on_gpu
+    }
+
+    /// Render one frame. `exposure` and `ramp_len` set the GPU's text
+    /// stream (the same tone map and ramp the overlays use).
+    pub fn render(&mut self, scene: &Scene, w: usize, h: usize, rs: &RenderSettings, exposure: f32, ramp_len: usize) {
+        self.on_gpu = false;
+        #[cfg(feature = "gpu")]
+        if let Some(g) = self.gpu.as_mut().filter(|_| self.use_gpu && crate::gpu::supports(scene)) {
+            match g.render(scene, w, h, rs, exposure, ramp_len) {
+                Ok(()) => {
+                    self.on_gpu = true;
+                    return;
+                }
+                Err(e) => {
+                    self.gpu_problem = Some(e);
+                    self.gpu = None;
+                }
+            }
+        }
+        let _ = (exposure, ramp_len);
+        self.cpu.render(scene, w, h, rs);
+    }
+
+    /// The last frame, from whichever renderer drew it.
+    pub fn view(&self) -> Option<FrameView<'_>> {
+        #[cfg(feature = "gpu")]
+        if self.on_gpu {
+            return self.gpu.as_ref().and_then(|g| g.view());
+        }
+        self.cpu.view()
     }
 }
 
@@ -199,6 +447,11 @@ impl QualityGovernor {
 
     pub fn level(&self) -> u8 {
         self.level
+    }
+
+    /// The smoothed render time as a share of the frame budget.
+    pub fn load(&self) -> f32 {
+        self.load
     }
 
     /// Pin a quality level (clamped), e.g. for benchmarks.

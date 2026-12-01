@@ -65,6 +65,20 @@ also offers 1-3x size and six fonts. *Per-solid inputs* replaces the metrics tab
 `SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY` bindings separated by `;` (desktop: `--bind`). Floor patterns
 show only their own sliders. The **Settings** button rides on the panel's top-left corner.
 
+**Lights and shapes** (from platomon-scr): up to 10 *dynamic lights* move among the solids
+(random, orbit, pogo, trailing or leading), lighting and tinting them; with *React to sound*
+the sound halo's source sets their brightness (loudness) and colour (pitch). The *solar* layout
+puts the solids in orbits, optionally round a sun inside the busiest one. *Curvature* (-10 dished
+to +10 round) and *Truncation* reshape every solid, and Apply now glides: solids move from where
+they were to their new places instead of starting over. *Dynamic mode* changes one visible
+setting of the look every 5 to 15 s, as the screensaver's does.
+
+**Simulated sensors**: the simulated machine also reports CPU and GPU temperatures (following the
+load of the last ~16 s), clocks (3.6 GHz base, 5.2 GHz boost) and voltages, disk temperatures,
+and 8 cores (`cpu:0`..`cpu:7`, or *Split CPU into cores*). On the desktop these come from this
+machine (`--list sensors`); platomon-scr's Windows metrics daemon and sensor service are not part
+of this repository.
+
 Colour gradients are drawn as coloured text.
 The simulated machine has adapters `Ethernet`, `Wi-Fi`, `vEthernet` and disks `C:\`, `D:\`, `E:\`.
 Browsers cap drawing at the display's refresh rate and throttle hidden tabs.

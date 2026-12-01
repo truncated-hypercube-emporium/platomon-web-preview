@@ -1,7 +1,7 @@
 //! Background collector thread. Polls the system at `poll_hz` and publishes
 //! the latest immutable [`RawMetrics`] snapshot.
 //!
-//! The sample types are platform-neutral; the thread and the OS samplers
+//! The sample types (as in platomon-scr's `daemon/proto/src/metrics.rs`) are platform-neutral; the thread and the OS samplers
 //! exist only in native builds (the browser build feeds [`crate::sim`]).
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,6 +12,44 @@ pub mod system;
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::Collector;
+
+// ---- sample types (platomon-scr: daemon/proto/src/metrics.rs)
+/// One reading of every sensor.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SensorSample {
+    /// °C
+    pub cpu_temp: Option<f32>,
+    /// MHz
+    pub cpu_clock: Option<f32>,
+    /// The CPU's nominal clock, MHz (boost goes past it).
+    pub cpu_clock_base: Option<f32>,
+    /// Core voltage, V.
+    pub cpu_volt: Option<f32>,
+    /// °C
+    pub gpu_temp: Option<f32>,
+    /// Core clock, MHz.
+    pub gpu_clock: Option<f32>,
+    /// The highest core clock the GPU reports it can reach, MHz.
+    pub gpu_clock_max: Option<f32>,
+    /// Core voltage, V.
+    pub gpu_volt: Option<f32>,
+}
+
+impl SensorSample {
+    /// Fill every field `self` lacks from `other`.
+    pub fn or(self, other: SensorSample) -> SensorSample {
+        SensorSample {
+            cpu_temp: self.cpu_temp.or(other.cpu_temp),
+            cpu_clock: self.cpu_clock.or(other.cpu_clock),
+            cpu_clock_base: self.cpu_clock_base.or(other.cpu_clock_base),
+            cpu_volt: self.cpu_volt.or(other.cpu_volt),
+            gpu_temp: self.gpu_temp.or(other.gpu_temp),
+            gpu_clock: self.gpu_clock.or(other.gpu_clock),
+            gpu_clock_max: self.gpu_clock_max.or(other.gpu_clock_max),
+            gpu_volt: self.gpu_volt.or(other.gpu_volt),
+        }
+    }
+}
 
 /// Throughput of one disk or network adapter, bytes/s.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,6 +62,34 @@ pub struct IoSample {
     pub a_bps: f64,
     /// write / tx
     pub b_bps: f64,
+    /// A disk's temperature, degrees Celsius.
+    pub temp: Option<f32>,
+}
+
+/// One GPU's readings, each if it gives it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuSample {
+    /// The same from sample to sample.
+    pub id: String,
+    pub name: String,
+    /// Utilisation, and its memory controller's, 0..=100.
+    pub util: Option<f32>,
+    pub mem_util: Option<f32>,
+    /// Core temperature, degrees Celsius.
+    pub temp: Option<f32>,
+    /// Core clock now and the most it can reach, MHz.
+    pub clock: Option<f32>,
+    pub clock_max: Option<f32>,
+    /// Core voltage, V.
+    pub volt: Option<f32>,
+}
+
+impl GpuSample {
+    /// The busiest (ties, or none saying: the first).
+    pub fn busiest(list: &[GpuSample]) -> Option<&GpuSample> {
+        let load = |g: &GpuSample| g.util.unwrap_or(-1.0);
+        list.iter().reduce(|a, b| if load(b) > load(a) { b } else { a })
+    }
 }
 
 impl IoSample {
@@ -56,10 +122,26 @@ pub struct RawMetrics {
     pub gpu_util: Option<f32>,
     /// 0..=100
     pub gpu_mem_util: Option<f32>,
+    /// Each logical core's utilisation, 0..=100 (empty when unavailable).
+    pub cpu_cores: Vec<f32>,
+    /// Temperatures, clocks and voltages.
+    pub sensors: SensorSample,
+    /// Each GPU, where they are told apart; the single readings above are
+    /// the busiest one's, never a mix.
+    pub gpus: Vec<GpuSample>,
     /// Per disk (empty when unavailable).
     pub disks: Vec<IoSample>,
     /// Per network adapter, loopback excluded (empty when unavailable).
     pub nics: Vec<IoSample>,
+}
+
+/// sysinfo reports a process's CPU as % of one core; convert to the
+/// system-wide 0..=100 basis used by global CPU usage.
+pub fn self_cpu_system_basis(process_pct: f32, ncpus: usize) -> f32 {
+    if !process_pct.is_finite() {
+        return 0.0;
+    }
+    (process_pct / ncpus.max(1) as f32).clamp(0.0, 100.0)
 }
 
 #[cfg(test)]

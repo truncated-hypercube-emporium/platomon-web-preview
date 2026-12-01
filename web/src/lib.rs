@@ -154,7 +154,10 @@ fn camera_params(c: &Config) -> CameraParams {
 pub fn load(toml: &str) -> Result<(Config, Vec<SlotSpec>, Option<f32>), String> {
     let mut cfg = Config::from_toml(toml)?;
     cfg.sanitize();
-    let slots = cfg.resolve_slots()?;
+    // Split CPU: one solid per core of the simulated machine (not of the
+    // computer the page runs on).
+    let slots = Config { split_cpu: false, ..cfg.clone() }.resolve_slots()?;
+    let slots = if cfg.split_cpu { platomon::config::split_cpu_slots(slots, platomon::sim::CORES) } else { slots };
     let ratio = aspect::parse_aspect(&cfg.aspect)?;
     cfg.color_map().map_err(|e| format!("color: {e}"))?;
     cfg.tag_color.parse::<color::TagColor>().map_err(|e| format!("tag_color: {e}"))?;
@@ -166,8 +169,10 @@ impl App {
     pub fn new(cfg: Config, slots: Vec<SlotSpec>, ratio: Option<f32>, sim: Sim) -> Self {
         let anim = anim_params(&cfg);
         let layout: Vec<SlotLayout> = slots.iter().map(|s| SlotLayout { solid: s.solid, ring: s.ring }).collect();
-        let scene = Scene::arranged(&layout, &anim, &camera_params(&cfg), &cfg.arrangement(&slots))
+        let mut scene = Scene::arranged(&layout, &anim, &camera_params(&cfg), &cfg.arrangement(&slots))
             .with_ground(&cfg.ground_params());
+        scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
+        scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
         let drives = Drives::new(&SlotSpec::drives(&slots), cfg.delta_period);
         let metrics = MetricsState::new(&cfg, drives.sources());
         let weights = drives.weights(&cfg.weights);
@@ -234,6 +239,10 @@ impl App {
         c.tag_color = new.tag_color.clone();
         c.tag_blocks = new.tag_blocks;
         c.tag_place = new.tag_place;
+        c.dyn_style = new.dyn_style;
+        c.dyn_intensity = new.dyn_intensity;
+        c.dyn_react = new.dyn_react;
+        self.scene.dyn_lights.set_look(c.dyn_style, c.dyn_intensity);
         c.halo_color = new.halo_color;
         c.color = new.color.clone();
         c.color_by = new.color_by;
@@ -282,6 +291,9 @@ impl App {
             c.bg_dot_spacing = new.bg_dot_spacing;
             c.bg_dot_variability = new.bg_dot_variability;
             c.bg_invert_half = new.bg_invert_half;
+            c.bg_tri_colors = new.bg_tri_colors;
+            c.bg_cell_edge = new.bg_cell_edge;
+            c.bg_cell_cycle = new.bg_cell_cycle;
             debug_assert_eq!(c.ground_params(), ground, "every ground setting copied");
         }
         self.target = self.target.clamp(c.fps_min, c.fps_max);
@@ -307,6 +319,16 @@ impl App {
             _ => TagFont::Strokes,
         };
         self.last = None;
+    }
+
+    /// Carry on from the app before a restart: solids glide from where they
+    /// were to their new places (and shapes); camera, floor, lights and the
+    /// sound halo carry on.
+    pub fn inherit(&mut self, old: App) {
+        self.scene.inherit(&old.scene);
+        self.sound = old.sound;
+        self.sound.reset_places(&self.scene);
+        self.halo_time = 0.0;
     }
 
     pub fn sound(&self) -> &SoundHalo {
@@ -337,8 +359,15 @@ impl App {
         }
         self.metrics.tick(dt);
         self.drives.tick(&self.metrics, dt);
+        // shape, curvature and truncation: each glides to its setting
         for (i, k) in self.drives.shapes().enumerate() {
-            self.scene.set_kind(i, k);
+            self.scene.aim_kind(i, k);
+        }
+        for (i, &c) in self.drives.curvatures().iter().enumerate() {
+            self.scene.aim_curvature(i, c);
+        }
+        for (i, &t) in self.drives.truncations().iter().enumerate() {
+            self.scene.aim_truncation(i, t);
         }
         let channels = self.drives.channels();
         self.activity = activity_score(channels, &self.weights);
@@ -349,6 +378,10 @@ impl App {
         // Sound first: its per-solid bands are the colour values for
         // `color_by = "sound"`.
         let halo = self.sound.next((dt - std::mem::take(&mut self.halo_time)).max(0.0));
+        // Light reactivity: loudness sets the dynamic lights' brightness and
+        // pitch their colour (as the screensaver does with its output device).
+        let react = self.cfg.dyn_react && self.sound.source != Source::Off && self.scene.dyn_lights.moving() > 0;
+        self.scene.dyn_lights.react(react.then_some((self.sound.loud, self.sound.place)));
         if self.cfg.color_by == ColorBy::Sound {
             self.levels.clear();
             self.levels.extend_from_slice(self.sound.colour_levels());
@@ -579,6 +612,9 @@ pub extern "C" fn configure(len: usize, restart: u32) -> u32 {
                     _ => {
                         let sim = h.sim.clone();
                         let mut app = App::new(cfg, slots, ratio, sim);
+                        if let Some(old) = h.app.take() {
+                            app.inherit(old);
+                        }
                         let (src, wide, bands) = h.sound;
                         app.set_sound(src, wide, bands);
                         let (scale, font) = h.tag_style;
@@ -862,7 +898,7 @@ mod tests {
 
     #[test]
     fn bad_config_reports_error() {
-        assert!(load("show = [\"cpu-temp\"]").unwrap_err().contains("unknown metric"));
+        assert!(load("show = [\"cpu-fan\"]").unwrap_err().contains("unknown metric"));
         assert!(load("nope = 1").is_err());
         assert!(load("color = \"plaid\"").unwrap_err().contains("unknown gradient"));
         assert!(load("layout = \"cube\"").is_err());
@@ -950,6 +986,40 @@ mod tests {
         assert!(s.meter.0 > 0.7, "peak {:?}", s.meter);
         assert!(s.meter.1 > 0.3, "60 Hz counts as bass {:?}", s.meter);
         assert!(s.last().unwrap().factor > 1.2 && s.factors().is_empty());
+    }
+
+    #[test]
+    fn lights_shapes_sensors_and_gliding_restarts() {
+        // Solar layout with a sun, three reactive dynamic lights, curved and
+        // truncated solids, the Voronoi floor.
+        let toml = "layout = \"solar\"\nsolar_sun = true\ndyn_lights = 3\ndyn_react = true\ncurvature = 4.0\ntruncation = 0.4\n\
+                    bg_pattern = \"voronoi\"\nshow_stats = true\ntags = true\n";
+        let mut a = app(toml);
+        a.set_sound(Source::Sim, HALO_SWINGS[0], true);
+        for _ in 0..20 {
+            let t = a.frame(0.05, 100, 30, 20.0, 0.01).to_string();
+            assert_eq!(t.split('\n').count(), 30);
+        }
+        assert!(a.scene.dyn_lights.moving() >= 3, "dynamic lights: {}", a.scene.dyn_lights.moving());
+        assert!(a.sound().loud > 0.0, "loudness drives the lights");
+        // Simulated sensors and per-core CPU read as metrics.
+        let mut b = app("show = [\"cpu-temp\", \"gpu-freq\", \"cpu-volt\", \"disk-temp\", \"cpu:3\"]\nshow_stats = true\n");
+        for _ in 0..12 {
+            b.frame(0.25, 100, 30, 4.0, 0.01);
+        }
+        let r = b.metrics.readings();
+        assert!(r.iter().take(4).all(|x| x.value.is_some()), "{:?}", r.iter().map(|x| x.value).collect::<Vec<_>>());
+        assert!(r[4].pct.is_some(), "cpu:3");
+        let (c, s, _) = load("split_cpu = true\nshow = [\"cpu\", \"ram\"]\n").unwrap();
+        assert_eq!(s.len(), platomon::sim::CORES + 1, "one solid per simulated core, plus ram ({})", c.split_cpu);
+        // A restart carries the scene on: solids keep their turn.
+        let mut h = app("");
+        h.frame(0.5, 60, 20, 10.0, 0.01);
+        let angles = h.scene.angles.clone();
+        let (c, s, r) = load("layout = \"line\"\n").unwrap();
+        let mut next = App::new(c, s, r, Sim::new(Profile::Cycle, 4.0, 1));
+        next.inherit(h);
+        assert_eq!(next.scene.angles, angles);
     }
 
     #[test]

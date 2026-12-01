@@ -6,7 +6,7 @@
 //! for the halo size, a 2048-point FFT into 12 log bands, bass-weighted
 //! brightness, and per-solid bands along the frequency gradient.
 
-use platomon::audio::{Analyzer, Envelope, FFT_N, SolidLevels, bass_weighted, frequency_gradient};
+use platomon::audio::{Analyzer, Envelope, FFT_N, Pitch, SolidLevels, bass_weighted, frequency_gradient};
 use platomon::overlay::{HALO_SWINGS, Halo, halo_factor, halo_lum, halo_reach};
 use platomon::scene::Scene;
 
@@ -62,6 +62,10 @@ pub struct SoundHalo {
     last: Option<Halo>,
     /// Latest raw readings, for the page's meter: peak, bass-weighted.
     pub meter: (f32, f32),
+    /// Light reactivity: loudness (the halo's size level) and pitch place.
+    pitch: Pitch,
+    pub loud: f32,
+    pub place: f32,
 }
 
 impl Default for SoundHalo {
@@ -83,6 +87,9 @@ impl Default for SoundHalo {
             factors: Vec::new(),
             last: None,
             meter: (0.0, 0.0),
+            pitch: Pitch::default(),
+            loud: 0.0,
+            place: 0.5,
         }
     }
 }
@@ -171,6 +178,8 @@ impl SoundHalo {
         let bw = bass_weighted(&bands);
         self.meter = (raw_peak, bw);
         let size = self.size.update(raw_peak, dt);
+        self.loud = size;
+        self.place = self.pitch.update(&bands, dt);
         let bass = self.bass.update(bw, dt);
         self.factors.clear();
         let swing = self.swing;

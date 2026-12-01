@@ -165,6 +165,15 @@ const METRICS = [
   { key: "disk-dev:C:\\", def: "truncated-cube", on: false },
   { key: "disk-dev:D:\\", def: "truncated-cube", on: false },
   { key: "disk-dev:E:\\", def: "truncated-cube", on: false },
+  { key: "cpu-temp", def: "truncated-tetrahedron", on: false, note: "30-95 °C" },
+  { key: "gpu-temp", def: "truncated-dodecahedron", on: false, note: "30-95 °C" },
+  { key: "cpu-freq", def: "cuboctahedron", on: false, note: "clock, up to its boost" },
+  { key: "gpu-freq", def: "icosidodecahedron", on: false, note: "clock, up to its maximum" },
+  { key: "cpu-volt", def: "truncated-octahedron", on: false, note: "core voltage" },
+  { key: "gpu-volt", def: "rhombic-triacontahedron", on: false, note: "core voltage" },
+  { key: "disk-temp", def: "rhombicuboctahedron", on: false, note: "hottest disk" },
+  { key: "disk-temp:C:\\", def: "rhombicuboctahedron", on: false },
+  ...[0, 1, 2, 3, 4, 5, 6, 7].map(n => ({ key: "cpu:" + n, def: "icosahedron", on: false, note: "one core" })),
 ];
 const RAMPS = { default: " .,:;-~=+*ox#%&@", classic: " .:-=+*#%@", "32-level": " `-.':\"~=*+c7ix5ah6HmB80$MWNQg&@", blocks: " ░▒▓█", dots: " ·:∙•●" };
 const SOUND_SOURCES = ["off", "simulated music", "microphone", "chiptune"];
@@ -189,6 +198,7 @@ const SECTIONS = [
            "By frequency: the simplest solid hears the bass, the most complex the treble. " +
            "Desktop: the platomon-scr screensaver (sound, halo_wide, halo_bands)." },
   { title: "Display", kind: "live", open: true, fields: [
+    { id: "dynamic", label: "Dynamic mode", type: "check", init: false, kind: "view" },
     { id: "font", label: "Font size", type: "range", min: 4, max: 24, step: 1, init: 6, kind: "view", fmt: v => v + " px" },
     { id: "char_auto", label: "Auto cell aspect", type: "check", init: false, kind: "view" },
     { id: "char_aspect", label: "Cell aspect", type: "range", min: 0.3, max: 1, step: 0.01, init: 0.55, def: 0.5, flag: "--char-aspect" },
@@ -238,7 +248,7 @@ const SECTIONS = [
   ]},
   { title: "Background", kind: "live", fields: [
     { id: "bg_lum", label: "Luminosity", type: "range", min: 0, max: 10, step: 0.5, init: 0, def: 5, flag: "--bg-lum", fmt: v => v == 0 ? "off" : v },
-    { id: "bg_pattern", label: "Pattern", type: "select", options: ["solid","checker","diamond","brick","triangles","hex","radial","quasicrystal","rain","ocean","julia","carpet","clouds","polka"], init: "solid", def: "solid", flag: "--bg-pattern" },
+    { id: "bg_pattern", label: "Pattern", type: "select", options: ["solid","checker","diamond","brick","triangles","hex","radial","quasicrystal","rain","ocean","julia","carpet","clouds","polka","voronoi"], init: "solid", def: "solid", flag: "--bg-pattern" },
     { id: "bg_waves", label: "Waves", type: "range", min: 3, max: 24, step: 1, init: 7, def: 7, flag: "--bg-waves", fmt: v => v + "-fold", pattern: ["quasicrystal"] },
     { id: "bg_wave_speed", label: "Flow speed", type: "range", min: -3, max: 3, step: 0.1, init: 0.6, def: 0.6, flag: "--bg-wave-speed", fmt: v => v + " rad/s", pattern: ["quasicrystal","rain","ocean","julia","clouds"] },
     { id: "bg_drops", label: "Raindrops", type: "range", min: 1, max: 48, step: 1, init: 12, def: 12, flag: "--bg-drops", pattern: ["rain"] },
@@ -251,6 +261,9 @@ const SECTIONS = [
     { id: "bg_carpet_levels", label: "Carpet levels", type: "range", min: 1, max: 8, step: 1, init: 5, def: 5, flag: "--bg-carpet-levels", pattern: ["carpet"] },
     { id: "bg_octaves", label: "Octaves", type: "range", min: 1, max: 10, step: 1, init: 5, def: 5, flag: "--bg-octaves", pattern: ["clouds"] },
     { id: "bg_roughness", label: "Roughness", type: "range", min: 0.1, max: 0.9, step: 0.05, init: 0.5, def: 0.5, flag: "--bg-roughness", pattern: ["clouds"] },
+    { id: "bg_tri_colors", label: "Triangle tones", type: "range", min: 2, max: 8, step: 1, init: 2, def: 2, flag: "--bg-tri-colors", pattern: ["triangles"] },
+    { id: "bg_cell_edge", label: "Cell edges", type: "range", min: 0, max: 0.3, step: 0.01, init: 0.06, def: 0.06, flag: "--bg-cell-edge", fmt: v => v == 0 ? "none" : v + " tiles", pattern: ["voronoi"] },
+    { id: "bg_cell_cycle", label: "Colour drift", type: "range", min: 0, max: 4, step: 0.1, init: 1, def: 1, flag: "--bg-cell-cycle", fmt: v => v == 0 ? "fixed" : v + "×", pattern: ["voronoi"] },
     { id: "bg_sectors", label: "Sectors", type: "range", min: 2, max: 64, step: 1, init: 12, def: 12, flag: "--bg-sectors", pattern: ["radial"] },
     { id: "bg_dot_size", label: "Dot size", type: "range", min: 0.05, max: 4, step: 0.05, init: 0.5, def: 0.5, flag: "--bg-dot-size", fmt: v => v + " tiles", pattern: ["polka"] },
     { id: "bg_dot_spacing", label: "Dot spacing", type: "range", min: 0.25, max: 8, step: 0.05, init: 1, def: 1, flag: "--bg-dot-spacing", fmt: v => v + " tiles", pattern: ["polka"] },
@@ -266,6 +279,14 @@ const SECTIONS = [
     { id: "bg_rotate_period", label: "Rotate period", type: "range", min: 2, max: 120, step: 1, init: 60, def: 60, flag: "--bg-rotate-period", fmt: v => v + " s" },
     { id: "far_ground", label: "Extended floor", type: "check", init: false, def: false, flag: "--far-ground" },
   ]},
+  { title: "Dynamic lights", kind: "live", fields: [
+    { id: "dyn_lights", label: "Lights", type: "range", min: 0, max: 10, step: 1, init: 0, def: 0, flag: "--dyn-lights", kind: "restart", fmt: v => v == 0 ? "off" : v },
+    { id: "dyn_motion", label: "Motion", type: "select", options: ["random","orbit","pogo","trailing","leading"], init: "random", def: "random", flag: "--light-motion", kind: "restart" },
+    { id: "dyn_palette", label: "Colours", type: "select", options: ["rainbow","white","match", ...GRADIENTS.filter(g => g !== "rainbow")], init: "rainbow", def: "rainbow", flag: "--light-colors", kind: "restart" },
+    { id: "dyn_style", label: "Look", type: "select", options: ["gradient","circle","invisible"], init: "circle", def: "circle", flag: "--light-style" },
+    { id: "dyn_intensity", label: "Intensity", type: "range", min: 1, max: 15, step: 0.5, init: 1, def: 1, flag: "--light-intensity", fmt: v => "×" + v },
+    { id: "dyn_react", label: "React to sound", type: "check", init: false, def: false },
+  ], hint: "Small coloured lights moving among the solids, lighting and tinting them. React to sound: loudness sets their brightness and pitch their colour (bass red to treble violet), from the Sound halo's source. Count, motion and colours take effect on Apply." },
   { title: "Animation", kind: "live", fields: [
     { id: "min_scale", label: "Min scale", type: "range", min: 0.05, max: 1, step: 0.05, init: 0.45, def: 0.45 },
     { id: "max_scale", label: "Max scale", type: "range", min: 0.1, max: 1, step: 0.05, init: 1, def: 1 },
@@ -274,7 +295,12 @@ const SECTIONS = [
   ]},
   { title: "Scene & camera", kind: "restart", fields: [
     { id: "metrics", type: "metrics" },
-    { id: "layout", label: "Layout", type: "select", options: ["rings","sphere","line","stack","orbit"], init: "rings", def: "rings", flag: "--layout" },
+    { id: "layout", label: "Layout", type: "select", options: ["rings","sphere","line","stack","orbit","solar"], init: "rings", def: "rings", flag: "--layout" },
+    { id: "solar_sun", label: "Sun in the busiest", type: "check", init: false, def: false, flag: "--solar-sun", layout: ["solar"] },
+    { id: "split_cpu", label: "Split CPU into cores", type: "check", init: false, def: false, flag: "--split-cpu" },
+    { id: "curvature", label: "Curvature", type: "range", min: -10, max: 10, step: 0.5, init: 0, def: 0, flag: "--curvature", fmt: v => v == 0 ? "flat" : v < 0 ? v + " (dished)" : "+" + v + " (round)" },
+    { id: "truncation", label: "Truncation", type: "range", min: 0, max: 1, step: 0.01, init: 0, def: 0, flag: "--truncation", fmt: v => v == 0 ? "none" : v },
+    { id: "floor_clearance", label: "Float above floor", type: "check", init: true, def: true, flag: "--no-floor-clearance", invertFlag: true },
     { id: "ordering", label: "Ordering", type: "select", options: ["listed","simple","complex","random"], init: "listed", def: "listed", flag: "--ordering" },
     { id: "spacing", label: "Spacing", type: "range", min: 0.25, max: 4, step: 0.05, init: 1, def: 1, flag: "--spacing", fmt: v => v + "×" },
     { id: "distance_scale", label: "Distance scaling", type: "range", min: -2, max: 2, step: 0.1, init: 0, def: 0, flag: "--distance-scale", fmt: v => v == 0 ? "off" : v },
@@ -339,7 +365,11 @@ function tomlFor(v, rows, seed) {
          "tags = " + !!v.tags, "tag_color = " + q(v.tag_color || "complement"), "tag_blocks = " + !!v.tag_blocks, "tag_fixed_len = " + !!v.tag_fixed_len, "tag_place = " + q(v.tag_place));
   L.push("color = " + q(v.color || "off"), "color_by = " + q(v.color_by), "colors = " + int(v.colors), "bg_color = " + q(v.bg_color),
          "color_reverse = " + !!v.color_reverse, "halo_color = " + q(v.halo_color),
-         "layout = " + q(v.layout), "ordering = " + q(v.ordering), "spacing = " + num(v.spacing), "distance_scale = " + num(v.distance_scale),
+         "layout = " + q(v.layout), "solar_sun = " + !!v.solar_sun, "split_cpu = " + !!v.split_cpu,
+         "curvature = " + num(v.curvature), "truncation = " + num(v.truncation), "floor_clearance = " + !!v.floor_clearance,
+         "dyn_lights = " + int(v.dyn_lights), "dyn_motion = " + q(v.dyn_motion), "dyn_palette = " + q(v.dyn_palette),
+         "dyn_style = " + q(v.dyn_style), "dyn_intensity = " + num(v.dyn_intensity), "dyn_react = " + !!v.dyn_react,
+         "ordering = " + q(v.ordering), "spacing = " + num(v.spacing), "distance_scale = " + num(v.distance_scale),
          "orbit_center = " + q(v.orbit_center), "orbit_velocity = " + num(v.orbit_velocity), "orbit_inclination = " + num(v.orbit_inclination),
          "orbit_eccentricity = " + num(v.orbit_eccentricity), "orbit_variation = " + num(v.orbit_variation));
   L.push("camera = " + q(v.camera), "orbit_period = " + num(v.orbit_period), "orbit_dir = " + q(v.orbit_dir),
@@ -358,7 +388,8 @@ function tomlFor(v, rows, seed) {
          "bg_julia_shape = " + num(v.bg_julia_shape), "bg_carpet_levels = " + int(v.bg_carpet_levels), "bg_octaves = " + int(v.bg_octaves),
          "bg_roughness = " + num(v.bg_roughness), "bg_sectors = " + int(v.bg_sectors), "bg_dot_size = " + num(v.bg_dot_size),
          "bg_dot_spacing = " + num(v.bg_dot_spacing), "bg_dot_variability = " + num(v.bg_dot_variability),
-         "bg_invert_half = " + !!v.bg_invert_half);
+         "bg_invert_half = " + !!v.bg_invert_half, "bg_tri_colors = " + int(v.bg_tri_colors),
+         "bg_cell_edge = " + num(v.bg_cell_edge), "bg_cell_cycle = " + num(v.bg_cell_cycle));
   L.push("min_scale = " + num(v.min_scale), "max_scale = " + num(v.max_scale), "idle_spin = " + num(v.idle_spin),
          "max_spin = " + num(v.max_spin), "smoothing_tau = " + num(v.smoothing_tau), "poll_hz = " + num(v.poll_hz));
   const solids = shown.filter(r => r.solid !== r.def), rings = shown.filter(r => r.ring !== "auto");
@@ -384,7 +415,7 @@ function cliFor(v, rows) {
     const same = f.type === "check" ? !!val === !!f.def : String(val) === String(f.def);
     if (same) continue;
     if (!f.flag) { if (!(id === "char_aspect" && v.char_auto)) configOnly++; continue; }
-    if (f.type === "check") { if (val) a.push(f.flag); else configOnly++; continue; }
+    if (f.type === "check") { if (!!val !== !!f.invertFlag) a.push(f.flag); else configOnly++; continue; }
     if (id === "color_by" && val === "sound") { soundOnly = true; continue; }
     if (id === "bindings") { for (const b of bindList(val)) a.push(f.flag, psQuote(b)); continue; }
     if (id === "legend_pos") { a.push(f.flag, { "top-left": "tl", "top-right": "tr", "bottom-left": "bl", "bottom-right": "br" }[val]); continue; }
@@ -586,6 +617,7 @@ function metricsControl() {
   t.append(tb); wrap.append(t);
   const h = document.createElement("div"); h.className = "hint";
   h.textContent = "Max 16 metrics. Simulated adapters: Ethernet, Wi-Fi, vEthernet; disks C:\\ D:\\ E:\\. " +
+    "Simulated CPU: 8 cores (cpu:0 to cpu:7), 3.6 GHz base, 5.2 GHz boost; temperatures follow the load of the last ~16 s. " +
     "Per-solid inputs (below) replace this table: one SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY per solid, separated by ';' (max 12); " +
     "an input is a metric, delta:METRIC (its change over the delta period) or off.";
   wrap.append(h);
@@ -638,6 +670,7 @@ function syncControls() {
   $("f-manual").disabled = values.profile !== "manual";
   for (const id of ["halo_wide", "halo_bands"]) $("f-" + id).disabled = values.sound_source === "off";
   $("f-volume").disabled = values.sound_source !== "chiptune";
+  for (const id of ["dyn_motion", "dyn_palette", "dyn_style", "dyn_intensity", "dyn_react"]) $("f-" + id).disabled = Number(values.dyn_lights) === 0;
   document.querySelectorAll("table.metrics tbody tr").forEach(tr => {
     const r = metricRows[tr.dataset.i]; const [on, so, ri] = tr.querySelectorAll("input,select");
     on.checked = r.on; so.value = r.solid; ri.value = r.ring;
@@ -681,6 +714,7 @@ function onChange(f) {
   if (f.kind === "sim") sendSim();
   if (f.kind === "sound") sendSound(f.id === "sound_source");
   if (f.id === "tag_size" || f.id === "tag_font") sendTagStyle();
+  if (f.id === "dynamic") scheduleDynamic();
   if (f.id === "font" || f.id === "char_auto") measure();
   if (liveMode && (f.kind === "live" || f.id === "ramp_preset" || f.id === "color_preset" || f.id === "tag_color_mode" || f.id === "char_auto" || f.id === "font")) applyLive();
   syncControls();
@@ -690,15 +724,58 @@ function applyLive() {
   if (sendConfig(false)) for (const id in FIELDS) if (FIELDS[id].kind === "live") applied[id] = values[id];
 }
 
-function applyRestart() {
+function applyRestart(quiet) {
   if (metricRows.filter(r => r.on).length === 0) { $("msg").className = ""; $("msg").textContent = "Pick at least one metric."; return; }
   if (metricRows.filter(r => r.on).length > 16) { $("msg").className = ""; $("msg").textContent = "At most 16 metrics."; return; }
   if (sendConfig(true)) {
     applied = { ...values }; appliedMetrics = JSON.stringify(metricRows);
-    $("msg").className = "ok"; $("msg").textContent = "Restarted with the new settings.";
-    setTimeout(() => { if ($("msg").className === "ok") $("msg").textContent = ""; }, 2500);
+    if (!quiet) flash("Applied: the solids glide to their new places.");
   }
   syncControls();
+}
+
+function flash(text) {
+  $("msg").className = "ok"; $("msg").textContent = text;
+  clearTimeout(flash.t);
+  flash.t = setTimeout(() => { if ($("msg").className === "ok") $("msg").textContent = ""; }, 2500);
+}
+
+// ------------------------------------------------------------------ dynamic mode
+// As in the platomon-scr screensaver: while it is on, one setting of the look
+// changes at random every 5 to 15 s, among those that show at the moment.
+// Scene settings go through Apply, which glides; nothing else is touched.
+const pick = a => a[Math.floor(Math.random() * a.length)];
+function dynamicRolls() {
+  const r = [
+    ["layout", FIELDS.layout.options],
+    ["camera", FIELDS.camera.options],
+    ["color_preset", ["off", ...GRADIENTS]],
+    ["wireframe", [true, false]],
+    ["dyn_lights", [0, 2, 3, 5]],
+  ];
+  if (Number(values.bg_lum) > 0) r.push(["bg_pattern", FIELDS.bg_pattern.options]);
+  if (values.sound_source !== "off") r.push(["halo_wide", FIELDS.halo_wide.options]);
+  if (values.tags) r.push(["tag_place", FIELDS.tag_place.options]);
+  if (values.color !== "off") r.push(["color_by", ["lum", "load", "spin", "sound"]]);
+  return r;
+}
+let dynTimer = 0;
+function scheduleDynamic() {
+  clearTimeout(dynTimer);
+  if (values.dynamic) dynTimer = setTimeout(() => { dynamicStep(); scheduleDynamic(); }, 5000 + Math.random() * 10000);
+}
+function dynamicStep() {
+  if (paused || !W) return;
+  const [id, opts] = pick(dynamicRolls());
+  const others = opts.filter(o => String(o) !== String(values[id]));
+  if (!others.length) return;
+  const f = FIELDS[id];
+  values[id] = pick(others);
+  onChange(f);
+  if (f.kind === "restart") applyRestart(true);
+  else if (!liveMode) applyLive();
+  const shown = f.type === "check" ? (values[id] ? "on" : "off") : values[id];
+  flash(`Dynamic mode: ${f.label.toLowerCase()} → ${shown}`);
 }
 
 // ------------------------------------------------------------------ screen sizing

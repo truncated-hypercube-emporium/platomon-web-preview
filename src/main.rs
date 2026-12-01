@@ -11,10 +11,11 @@ use platomon::clock::{self, FrameClock, SPIN_MARGIN};
 use platomon::color::{self, ColorBy, ColorMap, Gradient};
 use platomon::collector::{Collector, gpu::GpuSampler, system::SystemSampler};
 use platomon::config::{Config, SlotSpec, split_assignment};
+use platomon::debug::{self, Avg, DebugPanel};
 use platomon::drive::Drives;
 use platomon::metrics::{Channel, MetricKind, MetricsState, Reading, activity_score};
 use platomon::overlay::{LegendPos, OverlayOptions, Overlays, TagPlace};
-use platomon::render::{QualityGovernor, RenderSettings, Renderer, TraceSettings};
+use platomon::render::{AnyRenderer, QualityGovernor, RenderSettings, TraceSettings};
 use platomon::scene::camera::{CameraMode, CameraParams, OrbitDir};
 use platomon::scene::ground::{Pattern, Spin, parse_vec2};
 use platomon::scene::sdf::{Polyhedron, SolidKind};
@@ -74,14 +75,33 @@ struct Cli {
     #[arg(long, value_name = "METRIC=N")]
     ring: Vec<String>,
     /// One solid with its own inputs (repeatable, max 12; replaces --show):
-    /// SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY, e.g. "auto|cpu|delta:ram|cpu|off".
+    /// SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]], e.g.
+    /// "auto|cpu|delta:ram|cpu|off|-5|0.4@gpu-temp".
     /// SHAPE is a solid or auto; each input a metric, delta:METRIC (its change
-    /// over --delta-period) or off.
-    #[arg(long, value_name = "SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY")]
+    /// over --delta-period) or off. CURVATURE is -10..10 (dished to spherical),
+    /// or VALUE@INPUT: flat when the input is idle, VALUE at full load
+    /// (VALUE@INPUT@both: -VALUE idle). TRUNCATION is 0..1 (corners cut down
+    /// to the edges' midpoints at 1), or VALUE@INPUT: none when idle, VALUE at
+    /// full load (VALUE@INPUT@inv: VALUE idle, none at full load).
+    #[arg(long, value_name = "SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY[|CURVATURE[|TRUNCATION]]")]
     bind: Vec<String>,
     /// Seconds a delta input measures the change over (1..600).
     #[arg(long, value_name = "SECS")]
     delta_period: Option<f32>,
+    /// Split the CPU into its cores: every solid driven by the whole CPU
+    /// becomes one per logical core (cpu:0, cpu:1, ...; 32 solids at most).
+    #[arg(long)]
+    split_cpu: bool,
+    /// Curvature of every solid that sets none of its own (--bind's sixth
+    /// field): -10 (faces dished in, hyperboloid-like) to 10 (spherical);
+    /// 0 = flat faces.
+    #[arg(long, value_name = "-10..10", allow_negative_numbers = true)]
+    curvature: Option<f32>,
+    /// Truncation of every solid that sets none of its own (--bind's seventh
+    /// field): 0 (none) to 1 (every corner cut to its edges' midpoints; a
+    /// cube at 0.59 is the truncated cube).
+    #[arg(long, value_name = "0..1")]
+    truncation: Option<f32>,
 
     // ---- rendering
     /// Samples per pixel.
@@ -142,6 +162,33 @@ struct Cli {
     /// Extended floor: draw the ground plane 8x further out (shaded cheaply past the normal distance).
     #[arg(long)]
     far_ground: bool,
+    /// Dynamic lights: this many (0..10) small coloured lights moving among
+    /// the solids, lighting and tinting what the camera sees.
+    #[arg(long, value_name = "0..10")]
+    dyn_lights: Option<u32>,
+    /// How the dynamic lights move: random (wandering), orbit (round a solid each), pogo (hopping), trailing or leading (a solid each).
+    #[arg(long, value_name = "random|orbit|pogo|trailing|leading")]
+    light_motion: Option<platomon::scene::lights::LightMotion>,
+    /// The dynamic lights' colours: rainbow or another gradient preset (see
+    /// --list gradients), white, or match (the solids' gradient).
+    #[arg(long, value_name = "PALETTE")]
+    light_colors: Option<String>,
+    /// How the dynamic lights themselves look: gradient (a soft glow),
+    /// circle (a disc) or invisible (only their light shows).
+    #[arg(long, value_name = "gradient|circle|invisible")]
+    light_style: Option<platomon::scene::lights::LightStyle>,
+    /// The dynamic lights' intensity, 1 (standard) to 15: x4 lights a surface
+    /// twice as far away as brightly.
+    #[arg(long, value_name = "1..15")]
+    light_intensity: Option<f32>,
+    /// Let the solids rest just above the floor instead of floating so their
+    /// largest halo clears it (a big halo can then dip into the floor).
+    #[arg(long)]
+    no_floor_clearance: bool,
+    /// Solar layout: a glowing sun inside the busiest solid, no solid in the
+    /// centre; every solid orbits it as a planet or a moon.
+    #[arg(long)]
+    solar_sun: bool,
 
     // ---- colour
     /// Colour gradient: off, a preset (see --list gradients) or hex stops like "#000:#f80:#fff".
@@ -305,6 +352,18 @@ struct Cli {
     /// Radial background: sectors round the focal point (default 12).
     #[arg(long, value_name = "N")]
     bg_sectors: Option<u32>,
+    /// Triangles background: how many palette tones the triangles take,
+    /// 2..8 (default 2; triangles sharing an edge never match).
+    #[arg(long, value_name = "N")]
+    bg_tri_colors: Option<u32>,
+    /// Voronoi background: the dark edges between cells, tiles 0..0.3
+    /// (default 0.06; 0 = none).
+    #[arg(long, value_name = "TILES")]
+    bg_cell_edge: Option<f32>,
+    /// Voronoi background: how fast each cell's colour drifts, 0..4
+    /// (default 1; 0 = fixed colours).
+    #[arg(long, value_name = "X")]
+    bg_cell_cycle: Option<f32>,
     /// Polka background: each dot's size across, tiles (default 0.5).
     #[arg(long, value_name = "TILES")]
     bg_dot_size: Option<f32>,
@@ -317,6 +376,10 @@ struct Cli {
     /// Polka background: invert the dots on one side of a line through the centre.
     #[arg(long)]
     bg_invert_half: bool,
+    /// Space heater: render on the GPU through Vulkan (builds with the `gpu`
+    /// feature; the CPU renders when there is no Vulkan 1.1 GPU).
+    #[arg(long)]
+    gpu: bool,
 }
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -330,7 +393,7 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     }
     set!(spp, bounces, fps_min, fps_max, ramp, char_aspect, aspect, aspect_mode, camera, orbit_period, orbit_dir, orbit_bob);
     set!(bg_lum, bg_pattern, bg_contrast, bg_scale, bg_sway, bg_sway_period, bg_rotate, bg_rotate_period, bg_waves, bg_wave_speed, bg_drops);
-    set!(bg_ripple, bg_drop_life, bg_wind, bg_chop, bg_julia_iter, bg_julia_shape, bg_carpet_levels, bg_octaves, bg_roughness, bg_sectors);
+    set!(bg_ripple, bg_drop_life, bg_wind, bg_chop, bg_julia_iter, bg_julia_shape, bg_carpet_levels, bg_octaves, bg_roughness, bg_sectors, bg_tri_colors, bg_cell_edge, bg_cell_cycle);
     set!(bg_dot_size, bg_dot_spacing, bg_dot_variability);
     set!(legend_size, legend_opacity, legend_pos, tag_place);
     set!(color, color_by, bg_color, layout, ordering, spacing, focus_zoom, focus_tau);
@@ -353,8 +416,32 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     if cli.bg_invert_half {
         cfg.bg_invert_half = true;
     }
+    if cli.gpu {
+        cfg.gpu = true;
+    }
+    if let Some(n) = cli.dyn_lights {
+        cfg.dyn_lights = n;
+    }
+    if let Some(m) = cli.light_motion {
+        cfg.dyn_motion = m;
+    }
+    if let Some(p) = &cli.light_colors {
+        cfg.dyn_palette = p.trim().to_string();
+    }
+    if let Some(s) = cli.light_style {
+        cfg.dyn_style = s;
+    }
+    if let Some(i) = cli.light_intensity {
+        cfg.dyn_intensity = i;
+    }
     if cli.far_ground {
         cfg.far_ground = true;
+    }
+    if cli.solar_sun {
+        cfg.solar_sun = true;
+    }
+    if cli.no_floor_clearance {
+        cfg.floor_clearance = false;
     }
     // Choosing a colour source (or reversing) without a gradient picks a default one.
     if (cli.color_by.is_some() || cli.color_reverse) && cli.color.is_none() && cfg.color.trim() == "off" {
@@ -411,6 +498,15 @@ fn apply_cli(cfg: &mut Config, cli: &Cli) -> Result<(), String> {
     }
     if let Some(p) = cli.delta_period {
         cfg.delta_period = p;
+    }
+    if cli.split_cpu {
+        cfg.split_cpu = true;
+    }
+    if let Some(c) = cli.curvature {
+        cfg.curvature = c;
+    }
+    if let Some(t) = cli.truncation {
+        cfg.truncation = t;
     }
     if cli.stats {
         cfg.show_stats = true;
@@ -469,7 +565,9 @@ fn list(what: ListWhat) {
                     13 | 14 => "Catalan",
                     _ => "Archimedean",
                 };
-                println!("{:<26} {:>5} {:>8}  {family}", k.id(), p.face_planes().len(), p.vertices().len());
+                // (the truncated ones are also their parent at a truncation)
+                let made = k.truncation_of().map_or_else(String::new, |(parent, t)| format!(" (= {} at --truncation {t:.2})", parent.id()));
+                println!("{:<26} {:>5} {:>8}  {family}{made}", k.id(), p.face_planes().len(), p.vertices().len());
             }
         }
         ListWhat::Metrics => {
@@ -511,6 +609,7 @@ fn list(what: ListWhat) {
             println!("\nAlso: fill (default) or any W:H, e.g. --aspect 21:9");
         }
         ListWhat::Sensors => {
+            // Sampled in this process (platomon-scr asks its metrics daemon).
             let mut sys = SystemSampler::new();
             sys.sample(0.25); // prime counters
             std::thread::sleep(Duration::from_millis(1000));
@@ -518,14 +617,33 @@ fn list(what: ListWhat) {
             let mut gpu = GpuSampler::new();
             let g = gpu.sample();
             println!("GPU backend: {} ({})", gpu.backend_name(), g.map_or("n/a".into(), |g| format!("{:.0}%", g.util)));
-            println!("CPU: {}", m.cpu_total.map_or("n/a".into(), |c| format!("{c:.0}%")));
-            println!("\nDisks (use with disk-dev:NAME):");
+            println!("\nCPU: {}", m.cpu_total.map_or("n/a".into(), |c| format!("{c:.0}%")));
+            let cores: Vec<String> = m.cpu_cores.iter().map(|c| format!("{c:.0}")).collect();
+            println!("Cores (use with cpu:N, or --split-cpu): {} [{}%]", cores.len(), cores.join(" "));
+            println!("GPU: {}", m.gpu_util.map_or("n/a".into(), |g| format!("{g:.0}%")));
+            if m.gpus.len() > 1 {
+                for g in &m.gpus {
+                    println!("  {:<40} {}", g.name, g.util.map_or("n/a".into(), |u| format!("{u:.0}%")));
+                }
+            }
+            let s = &m.sensors;
+            let val = |v: Option<f32>, unit: &str, digits: usize| v.map_or("n/a".into(), |v| format!("{v:.digits$} {unit}"));
+            println!("\nSensors:");
+            println!("  cpu-temp {:>10}   gpu-temp {:>10}", val(s.cpu_temp, "\u{b0}C", 0), val(s.gpu_temp, "\u{b0}C", 0));
+            println!("  cpu-freq {:>10}   gpu-freq {:>10}", val(s.cpu_clock, "MHz", 0), val(s.gpu_clock, "MHz", 0));
+            println!("  cpu-volt {:>10}   gpu-volt {:>10}", val(s.cpu_volt, "V", 3), val(s.gpu_volt, "V", 3));
+            if cfg!(windows) && (s.cpu_volt.is_none() || s.cpu_temp.is_none()) {
+                println!("  (on Windows the CPU's temperature and voltage come from platomon-service, or from");
+                println!("   LibreHardwareMonitor or OpenHardwareMonitor while it runs)");
+            }
+            println!("\nDisks (use with disk-dev:NAME and disk-temp:NAME):");
             if m.disks.is_empty() {
                 println!("  none with I/O counters (disk-dev will show n/a)");
             }
             for d in &m.disks {
                 let alt = d.alt.as_deref().map(|a| format!("  [{a}]")).unwrap_or_default();
-                println!("  {:<24}{alt:<14} r{:>8.2} w{:>8.2} MB/s", d.name, d.a_bps / 1e6, d.b_bps / 1e6);
+                let temp = d.temp.map_or(String::new(), |t| format!("  {t:.0} \u{b0}C"));
+                println!("  {:<24}{alt:<14} r{:>8.2} w{:>8.2} MB/s{temp}", d.name, d.a_bps / 1e6, d.b_bps / 1e6);
             }
             println!("\nNetwork adapters (use with nic:NAME):");
             if m.nics.is_empty() {
@@ -560,8 +678,11 @@ fn camera_params(cfg: &Config) -> CameraParams {
 }
 
 fn build_scene(cfg: &Config, slots: &[SlotSpec]) -> Scene {
-    Scene::arranged(&layouts(slots), &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots))
-        .with_ground(&cfg.ground_params())
+    let mut scene = Scene::arranged(&layouts(slots), &anim_params(cfg), &camera_params(cfg), &cfg.arrangement(slots))
+        .with_ground(&cfg.ground_params());
+    scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
+    scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
+    scene
 }
 
 fn render_settings(cfg: &Config, ratio: Option<f32>) -> RenderSettings {
@@ -590,6 +711,12 @@ fn snapshot(cfg: &Config, slots: &[SlotSpec], ratio: Option<f32>, (w, h): (usize
             Channel { available: true, level: l, spin_y: l, spin_x: 0.2, activity: l }
         })
         .collect();
+    // Curvature and truncation: fixed, or from their inputs at the
+    // snapshot's made-up level.
+    for (i, (s, c)) in slots.iter().zip(&ch).enumerate() {
+        scene.set_curvature(i, s.curvature_at(c.level));
+        scene.set_truncation(i, s.truncation_at(c.level));
+    }
     // Step in ≤0.1 s increments, the way the live loop would.
     let secs = if secs.is_finite() { secs.clamp(0.0, 86_400.0) } else { 0.3 };
     let steps = (secs / 0.1).ceil().max(1.0) as usize;
@@ -597,8 +724,17 @@ fn snapshot(cfg: &Config, slots: &[SlotSpec], ratio: Option<f32>, (w, h): (usize
         scene.update(&ch, &anim, secs / steps as f32);
     }
     let vp = aspect::viewport(w, h, ratio, cfg.aspect_mode, cfg.char_aspect);
-    let mut r = Renderer::new();
-    r.render(&scene, vp.w, vp.h, &render_settings(cfg, ratio));
+    let ramp = Ramp::new(&cfg.ramp);
+    let mut r = AnyRenderer::new(cfg.gpu);
+    if let Some(why) = r.gpu_problem() {
+        eprintln!("platomon: --gpu: {why}; rendering on the CPU");
+    }
+    let t = std::time::Instant::now();
+    r.render(&scene, vp.w, vp.h, &render_settings(cfg, ratio), cfg.exposure, ramp.len());
+    if cfg.gpu {
+        let on = r.gpu_name().filter(|_| r.on_gpu()).map_or_else(|| "the CPU".to_string(), |n| n.to_string());
+        eprintln!("platomon: --gpu: {}x{} rendered on {on} in {:.2} ms", vp.w, vp.h, t.elapsed().as_secs_f64() * 1e3);
+    }
     let labels: Vec<String> =
         slots.iter().zip(&ch).map(|(s, c)| format!("{} {:.0}%", s.metric.key().to_uppercase(), c.level * 100.0)).collect();
     let legend = cfg.legend_params();
@@ -607,7 +743,7 @@ fn snapshot(cfg: &Config, slots: &[SlotSpec], ratio: Option<f32>, (w, h): (usize
         legend: cfg.legend.then_some(&legend),
         labels: &labels,
         char_aspect: cfg.char_aspect,
-        ramp: &Ramp::new(&cfg.ramp),
+        ramp: &ramp,
         exposure: cfg.exposure,
         color: cmap.as_ref(),
         levels: &{
@@ -803,6 +939,7 @@ fn run(
 ) -> io::Result<()> {
     install_panic_hook();
     let collector = Collector::spawn(cfg.poll_hz);
+    let started = Instant::now();
     let _guard = TerminalGuard::enter()?;
     let mut out = io::stdout().lock();
 
@@ -821,7 +958,7 @@ fn run(
     let mut levels: Vec<f32> = Vec::new();
     let weights = drives.weights(&cfg.weights);
     let mut fps = FrameClock::new(cfg.fps_min, cfg.fps_max, cfg.fps_curve, cfg.fps_slew).inverted(cfg.fps_invert);
-    let mut renderer = Renderer::new();
+    let mut renderer = AnyRenderer::new(cfg.gpu);
     let mut governor = QualityGovernor::default();
     let mut frame = String::with_capacity(cols as usize * rows as usize * 2 + 1024);
     let mut overlays = Overlays::new(&scene);
@@ -832,6 +969,11 @@ fn run(
     let tag_ink = cfg.tag_ink(cmap);
     let mut labels: Vec<String> = Vec::new();
     let mut tag_labels: Vec<String> = Vec::new();
+    // F1: the debug panel, and the timings it shows.
+    let mut show_debug = false;
+    let (mut t_render, mut t_compose, mut t_write, mut t_late) = (Avg::default(), Avg::default(), Avg::default(), Avg::default());
+    let (mut frames, mut last_bytes) = (0u64, 0usize);
+    let (mut dbg_chars, mut dbg_colors): (Vec<char>, Vec<u32>) = (Vec::new(), Vec::new());
 
     loop {
         // Wait for the frame deadline, staying responsive to input. Input is
@@ -851,6 +993,12 @@ fn run(
                     Action::ToggleLegend => show_legend = !show_legend,
                     Action::ToggleWireframe => wireframe = !wireframe,
                     Action::ToggleTags => tags = !tags,
+                    Action::ToggleDebug => {
+                        show_debug = !show_debug;
+                        for a in [&mut t_render, &mut t_compose, &mut t_write, &mut t_late] {
+                            a.reset_peak();
+                        }
+                    }
                     Action::Resize(w, h) => {
                         (cols, rows) = (w, h);
                         need_clear = true;
@@ -886,8 +1034,15 @@ fn run(
         drives.tick(&metrics, dt);
         let channels = drives.channels();
         fps.update_target(activity_score(channels, &weights), dt);
+        // shape, curvature and truncation: each glides to its setting
         for (i, k) in drives.shapes().enumerate() {
-            scene.set_kind(i, k);
+            scene.aim_kind(i, k);
+        }
+        for (i, &c) in drives.curvatures().iter().enumerate() {
+            scene.aim_curvature(i, c);
+        }
+        for (i, &t) in drives.truncations().iter().enumerate() {
+            scene.aim_truncation(i, t);
         }
         scene.update(channels, &anim, dt);
         scene.color_values(cfg.color_by, drives.color_channels(), &mut levels);
@@ -897,7 +1052,9 @@ fn run(
         let settings = if cfg.adaptive_quality { governor.apply(base) } else { base };
 
         let t0 = Instant::now();
-        renderer.render(&scene, vp.w, vp.h, &settings);
+        renderer.render(&scene, vp.w, vp.h, &settings, cfg.exposure, ramp.len());
+        t_render.push(t0.elapsed().as_secs_f32());
+        let tc = Instant::now();
         let stats_text = show_stats.then(|| {
             let extra = if governor.level() > 0 { format!(" | q-{}", governor.level()) } else { String::new() };
             ui::stats_line_fit(&metrics.readings(), fps.achieved_fps(), fps.target_fps(), &extra, cols as usize)
@@ -934,9 +1091,45 @@ fn run(
         };
         if let Some(view) = renderer.view() {
             let cells = overlays.compose(&view, vp.w, vp.h, &scene, &opt);
-            let colors = cells.colors;
-            ascii::compose_terminal(cells.chars, colors, &vp, (cols as usize, area_h), stats, &mut frame);
+            if show_debug {
+                let mut p = DebugPanel::new();
+                debug::program_rows(&mut p, started, frames);
+                p.row("metrics", "sampled in this process".to_string());
+                p.section("frame")
+                    .row(
+                        "fps",
+                        format!(
+                            "{:.1} achieved, target {:.1} (range {}-{}{})",
+                            fps.achieved_fps(),
+                            fps.target_fps(),
+                            cfg.fps_min,
+                            cfg.fps_max,
+                            if cfg.fps_invert { ", inverted" } else { "" }
+                        ),
+                    )
+                    .row("grid", format!("{}x{} cells in a {cols}x{rows} terminal", vp.w, vp.h))
+                    .row("render", t_render.ms())
+                    .row("compose", t_compose.ms())
+                    .row("write", format!("{} ({} KB a frame)", t_write.ms(), last_bytes / 1024))
+                    .row("late wake", t_late.ms());
+                debug::renderer_rows(&mut p, cfg, &renderer, &governor, &base, &settings);
+                debug::scene_rows(&mut p, cfg, &scene);
+                let lines = p.boxed(vp.w / 2, vp.h);
+                dbg_chars.clear();
+                dbg_chars.extend_from_slice(cells.chars);
+                dbg_colors.clear();
+                if let Some(c) = cells.colors {
+                    dbg_colors.extend_from_slice(c);
+                }
+                let has_colors = cells.colors.is_some();
+                debug::stamp(&lines, &mut dbg_chars, has_colors.then_some(&mut dbg_colors[..]), vp.w, vp.h, color::NONE);
+                ascii::compose_terminal(&dbg_chars, has_colors.then_some(&dbg_colors[..]), &vp, (cols as usize, area_h), stats, &mut frame);
+            } else {
+                let colors = cells.colors;
+                ascii::compose_terminal(cells.chars, colors, &vp, (cols as usize, area_h), stats, &mut frame);
+            }
         }
+        t_compose.push(tc.elapsed().as_secs_f32());
         let render_secs = t0.elapsed().as_secs_f32();
 
         if need_clear {
@@ -948,6 +1141,10 @@ fn run(
         out.write_all(frame.as_bytes())?;
         out.flush()?;
         let write_secs = tw.elapsed().as_secs_f32();
+        t_write.push(write_secs);
+        t_late.push(late_secs);
+        last_bytes = frame.len();
+        frames += 1;
 
         governor.update(render_secs, fps.target_fps(), dt);
         if let Some(p) = perf.as_mut() {

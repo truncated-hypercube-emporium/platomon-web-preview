@@ -3,18 +3,23 @@
 
 pub mod camera;
 pub mod ground;
+pub mod lights;
 pub mod orbit;
 pub mod sdf;
+pub mod solar;
 
 use glam::{Mat3A, Vec2, Vec3A};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
-use crate::metrics::Channel;
+use crate::metrics::{Channel, Ema};
 pub use camera::{Camera, CameraParams, CameraRig};
-pub use ground::{Ground, GroundParams};
+pub use ground::{Ground, GroundParams, GroundShade, Pattern, PatternShape};
 pub use orbit::{OrbitCenter, OrbitParams, Orbits};
 use sdf::{Polyhedron, SolidKind, inverse_rotation};
+use lights::sun_inside;
+use solar::Solar;
+pub use sdf::MAX_AXES;
 
 /// Circumradius of every solid at scale 1.
 pub const BASE_RADIUS: f32 = 1.0;
@@ -75,6 +80,43 @@ pub struct Light {
     pub radius: f32,
     pub emission: f32,
 }
+
+impl Light {
+    /// `self` blended toward `other` by `w` (0 = self, 1 = other).
+    fn lerp(self, other: Light, w: f32) -> Light {
+        Light {
+            center: self.center.lerp(other.center, w),
+            radius: self.radius + (other.radius - self.radius) * w,
+            emission: self.emission + (other.emission - self.emission) * w,
+        }
+    }
+}
+
+/// `to` blended toward `from` by `w` (0 = `to`, 1 = `from`).
+fn blend_camera(to: Camera, from: Camera, w: f32) -> Camera {
+    let forward = to.forward.lerp(from.forward, w).try_normalize().unwrap_or(to.forward);
+    let right = forward.cross(Vec3A::Z).try_normalize().unwrap_or(to.right);
+    Camera {
+        pos: to.pos.lerp(from.pos, w),
+        forward,
+        right,
+        up: right.cross(forward),
+        hfov: to.hfov + (from.hfov - to.hfov) * w,
+        vfov: to.vfov + (from.vfov - to.vfov) * w,
+    }
+}
+
+/// Smooth changes. After a settings change solids glide to their new
+/// places, and the camera and light to theirs, with this time constant
+/// (seconds)...
+const GLIDE_TAU: f32 = 0.5;
+/// ...and sizes ease (rather than follow their inputs at once) this long.
+const EASE_SECS: f32 = 2.0;
+/// Curvature and truncation follow their settings with this time constant.
+const SHAPE_TAU: f32 = 0.35;
+/// A solid changing shape shrinks away and grows back as the new one, each
+/// way over this many seconds (a new solid grows in the same way).
+const SWAP_SECS: f32 = 0.35;
 
 /// Where the light sits relative to the centroid, per unit of layout scale,
 /// and its radius (tuned on the default 5-solid ring).
@@ -294,10 +336,13 @@ pub enum Layout {
     /// One solid in the centre, the others on orbits of different sizes
     /// around it ([`orbit`]).
     Orbit,
+    /// A solar system: the largest solid in the centre, planets round it,
+    /// moons round the planets ([`solar`]).
+    Solar,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 5] = [Layout::Rings, Layout::Sphere, Layout::Line, Layout::Stack, Layout::Orbit];
+    pub const ALL: [Layout; 6] = [Layout::Rings, Layout::Sphere, Layout::Line, Layout::Stack, Layout::Orbit, Layout::Solar];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -306,6 +351,7 @@ impl Layout {
             Layout::Line => "line",
             Layout::Stack => "stack",
             Layout::Orbit => "orbit",
+            Layout::Solar => "solar",
         }
     }
 }
@@ -319,7 +365,8 @@ impl std::str::FromStr for Layout {
             "line" | "row" => Ok(Self::Line),
             "stack" | "column" | "tower" => Ok(Self::Stack),
             "orbit" | "orbits" => Ok(Self::Orbit),
-            _ => Err(format!("unknown layout '{s}' (rings|sphere|line|stack|orbit)")),
+            "solar" | "solar-system" | "planets" => Ok(Self::Solar),
+            _ => Err(format!("unknown layout '{s}' (rings|sphere|line|stack|orbit|solar)")),
         }
     }
 }
@@ -378,6 +425,20 @@ pub struct Arrangement {
     /// The orbit layout's reference slot for a metric centre (CPU, RAM...);
     /// `None` = the first place.
     pub center_slot: Option<usize>,
+    /// Minimum floor distance: the solids float high enough that even their
+    /// largest halo clears the floor. Off, they rest just above it (the
+    /// solids never touch it, but a large halo can dip into it).
+    pub halo_clearance: bool,
+    /// Solar layout: a glowing sun light inside the busiest solid (every
+    /// solid then orbits the empty centre).
+    pub sun: bool,
+}
+
+/// How far below a solid's centre the lowest thing to keep off the floor
+/// reaches, in radii, and the gap it keeps: the largest halo, or (without
+/// the minimum floor distance) the solid itself.
+fn floor_reach(halo_clearance: bool) -> (f32, f32) {
+    if halo_clearance { (HALO_REACH_MAX, FLOAT_GAP) } else { (1.0, HOVER) }
 }
 
 impl Default for Arrangement {
@@ -390,6 +451,8 @@ impl Default for Arrangement {
             seed: 0,
             orbit: OrbitParams::default(),
             center_slot: None,
+            halo_clearance: true,
+            sun: false,
         }
     }
 }
@@ -433,6 +496,9 @@ fn nearest_factors(k: f32, pos: &[Vec3A]) -> Vec<f32> {
         })
         .collect()
 }
+
+/// With a sun light, the scene's main light keeps this share of its radiance.
+const SUN_MAIN_LIGHT: f32 = 0.5;
 
 /// Camera distance multiplier for the sphere layout.
 const SPHERE_FRAMING: f32 = 1.45;
@@ -478,15 +544,41 @@ pub struct Scene {
     /// Rings: `ring_pos` is a ground point and solids rest on it. Sphere:
     /// `ring_pos` is the solid's centre.
     grounded: bool,
+    /// [`Arrangement::halo_clearance`].
+    halo_clearance: bool,
     /// Slot the focus camera is on, and a challenger waiting out `FOCUS_HOLD`.
     focus: Option<usize>,
     challenger: Option<(usize, f32)>,
     /// Orbit layout: the orbits (`ring_pos` follows them every frame).
     pub orbits: Option<Orbits>,
+    /// Solar layout: the system (`ring_pos` follows it every frame).
+    pub solar: Option<Solar>,
     /// Distance scaling factor, -2..=2 (0 = off).
     distance_scale: f32,
     /// Per solid: its size multiplier from distance scaling.
     pub size_factor: Vec<f32>,
+    /// The dynamic lights (none unless [`Scene::set_dynamic_lights`]).
+    pub dyn_lights: lights::DynLights,
+    /// The sun light: the solid it is in, and its offset from that solid's
+    /// centre (gliding to nothing after it moves to another).
+    sun_slot: Option<usize>,
+    sun_lag: Vec3A,
+    /// Per solid: its size (scale before `presence`), its offset from its
+    /// place (gliding to nothing), how present it is (0 = shrunk away, while
+    /// changing shape or appearing) and the shape it is changing to, and
+    /// the curvature and truncation it is heading for.
+    size: Vec<f32>,
+    glide: Vec<Vec3A>,
+    presence: Vec<f32>,
+    pending: Vec<Option<SolidKind>>,
+    curve_aim: Vec<f32>,
+    trunc_aim: Vec<f32>,
+    /// After a settings change: seconds sizes still ease for, and the
+    /// camera and light it started from with how much of them still shows
+    /// (fading to nothing), and the light it is heading for.
+    easing: f32,
+    from: Option<(Camera, Light, f32)>,
+    light_aim: Light,
 }
 
 impl Scene {
@@ -509,8 +601,12 @@ impl Scene {
         let order = placement_order(&kinds, arr.ordering, arr.seed);
         let rings: Vec<Option<u32>> = order.iter().map(|&i| slots[i].ring).collect();
         let max_r = BASE_RADIUS * anim.max_scale.max(anim.min_scale);
-        let float_z = max_r * HALO_REACH_MAX + FLOAT_GAP;
-        let k_dist = clamp_distance_scale(arr.distance_scale);
+        let (reach_k, gap) = floor_reach(arr.halo_clearance);
+        let float_z = max_r * reach_k + gap;
+        // (the solar system keeps every solid its own size: its rings are
+        // spaced for that)
+        let k_dist = if layout == Layout::Solar { 0.0 } else { clamp_distance_scale(arr.distance_scale) };
+        let solar = (layout == Layout::Solar).then(|| Solar::new(&order, &arr.orbit, arr.sun, SPACING * spacing, max_r, float_z, arr.seed));
         // Orbits: the centre is raised so the lowest point of any orbit
         // keeps the largest halo clear of the ground.
         // (each orbit 10% of its radius beyond the last at the standard
@@ -529,12 +625,21 @@ impl Scene {
             k => distance_factor(k, 2.0 * o.reach),
         });
         if let (Some(o), Some(g)) = (&mut orbits, orbit_grow) {
-            o.centre.z += max_r * (g - 1.0).max(0.0) * HALO_REACH_MAX;
+            o.centre.z += max_r * (g - 1.0).max(0.0) * reach_k;
         }
         let (placed, placed_index, centroid) = match layout {
             Layout::Orbit => {
                 let o = orbits.as_ref().expect("orbit layout has orbits");
                 (order.iter().map(|&i| o.position(i)).collect(), order.iter().map(|&i| o.index[i]).collect(), o.centre)
+            }
+            Layout::Solar => {
+                let s = solar.as_ref().expect("solar layout has a system");
+                let tier = |r: solar::Role| match r {
+                    solar::Role::Sun => 0,
+                    solar::Role::Planet(_) => 1,
+                    solar::Role::Moon { .. } => 2,
+                };
+                (order.iter().map(|&i| s.position(i)).collect(), order.iter().map(|&i| tier(s.roles()[i])).collect(), s.centre)
             }
             Layout::Rings => {
                 let (p, idx) = ring_layout_spaced(&rings, spacing);
@@ -559,9 +664,9 @@ impl Scene {
         let size_factor = nearest_factors(k_dist, &ring_pos);
         let grow = orbit_grow.unwrap_or_else(|| size_factor.iter().copied().fold(0.0, f32::max)).max(DISTANCE_FACTOR.0);
         let max_r = max_r * grow;
-        let float_z = max_r * HALO_REACH_MAX + FLOAT_GAP;
+        let float_z = max_r * reach_k + gap;
         // (orbiting solids reach their apoapsis, wherever they start)
-        let reach = orbits.as_ref().map_or(0.0, |o| o.reach);
+        let reach = orbits.as_ref().map_or(0.0, |o| o.reach).max(solar.as_ref().map_or(0.0, |s| s.reach));
         let extent =
             ring_pos.iter().map(|p| (*p - centroid).length()).fold(reach, f32::max) + BASE_RADIUS * anim.max_scale * grow;
         // Float the solids so their largest halo clears the ground: rings
@@ -571,11 +676,11 @@ impl Scene {
         let grounded = matches!(layout, Layout::Rings | Layout::Line);
         let (mut ring_pos, mut centroid) = (ring_pos, centroid);
         match layout {
-            Layout::Orbit => {}
+            Layout::Orbit | Layout::Solar => {}
             Layout::Rings | Layout::Line => centroid.z += float_z - (max_r + HOVER),
             Layout::Sphere | Layout::Stack => {
-                let low = ring_pos.iter().map(|p| p.z).fold(f32::INFINITY, f32::min) - max_r * HALO_REACH_MAX;
-                let lift = (FLOAT_GAP - low).max(0.0);
+                let low = ring_pos.iter().map(|p| p.z).fold(f32::INFINITY, f32::min) - max_r * reach_k;
+                let lift = (gap - low).max(0.0);
                 for p in &mut ring_pos {
                     p.z += lift;
                 }
@@ -607,6 +712,10 @@ impl Scene {
                 let tilt = orbits.as_ref().map_or(0.0, |o| o.max_tilt.sin());
                 extent * (1.0 + (ORBIT_FRAMING_TILTED - 1.0) * tilt)
             }
+            Layout::Solar => {
+                let tilt = solar.as_ref().map_or(0.0, |s| s.max_tilt.sin());
+                extent * (1.0 + (ORBIT_FRAMING_TILTED - 1.0) * tilt)
+            }
             Layout::Rings | Layout::Line => extent,
         };
         let rig = CameraRig::new(cam, centroid, frame_extent);
@@ -632,17 +741,81 @@ impl Scene {
             slab_top: 2.0 * BASE_RADIUS + HOVER,
             max_radius: max_r,
             grounded,
+            halo_clearance: arr.halo_clearance,
             focus: None,
             challenger: None,
             orbits,
+            solar,
             distance_scale: k_dist,
             size_factor,
+            dyn_lights: lights::DynLights::default(),
+            sun_slot: None,
+            sun_lag: Vec3A::ZERO,
+            size: vec![anim.min_scale; slots.len()],
+            glide: vec![Vec3A::ZERO; slots.len()],
+            presence: vec![1.0; slots.len()],
+            pending: vec![None; slots.len()],
+            curve_aim: vec![0.0; slots.len()],
+            trunc_aim: vec![0.0; slots.len()],
+            easing: 0.0,
+            from: None,
+            light_aim: light,
         };
         for i in 0..s.solids.len() {
-            s.set_scale(i, anim.min_scale * s.size_factor[i]);
+            s.size[i] = anim.min_scale * s.size_factor[i];
+            s.set_scale(i, s.size[i]);
+        }
+        // a sun light: the scene's own light dims to let it lead
+        if s.solar.as_ref().is_some_and(|sys| sys.sun_light()) {
+            s.light.emission *= SUN_MAIN_LIGHT;
+            s.light_aim = s.light;
         }
         s.refresh_transforms();
+        s.place_sun(&[], 0.0);
+        s.locate_lights();
         s
+    }
+
+    /// Put the sun light (if the solar layout has one) in the busiest solid,
+    /// as bright and large as the system is busy; when another becomes the
+    /// busiest it glides over.
+    fn place_sun(&mut self, channels: &[Channel], dt: f32) {
+        let Some(sys) = self.solar.as_ref().filter(|s| s.sun_light()) else { return };
+        let innermost = || sys.roles().iter().position(|r| *r == solar::Role::Planet(0));
+        let Some(slot) = self.focus.or(self.sun_slot).or_else(innermost).filter(|&i| i < self.solids.len()) else { return };
+        let host = &self.solids[slot];
+        self.sun_lag *= 1.0 - Ema::alpha(dt, GLIDE_TAU);
+        if self.sun_slot != Some(slot) {
+            if let (Some(_), Some(sun)) = (self.sun_slot, self.dyn_lights.sun()) {
+                self.sun_lag = sun.center - host.center;
+            }
+            self.sun_slot = Some(slot);
+        }
+        if self.sun_lag.length_squared() < 1e-6 {
+            self.sun_lag = Vec3A::ZERO;
+        }
+        let live: Vec<f32> = channels.iter().filter(|c| c.available).map(|c| c.level.clamp(0.0, 1.0)).collect();
+        let a = if live.is_empty() { 0.0 } else { live.iter().sum::<f32>() / live.len() as f32 };
+        self.dyn_lights.set_sun(Some(sun_inside(host.center + self.sun_lag, sys.sun_radius, host.scale, a)));
+    }
+
+    /// Tell the dynamic lights where the solids are, `dt` seconds on.
+    fn follow_solids(&mut self, dt: f32) {
+        let moving = self.orbits.is_some() || self.solar.is_some();
+        self.dyn_lights.follow(self.solids.iter().map(|s| (s.center, s.scale)), moving, dt);
+    }
+
+    /// Note which solids each dynamic light is inside (they don't block it).
+    pub fn locate_lights(&mut self) {
+        for l in &mut self.dyn_lights.lights {
+            l.inside = 0;
+            for (i, s) in self.solids.iter().enumerate().take(64) {
+                let dc = l.center - s.center;
+                if dc.length_squared() < s.scale * s.scale && s.sdf_local(dc) < 0.0 {
+                    l.inside |= 1 << i;
+                }
+            }
+        }
     }
 
     /// Replace the background settings (keeps the focal-point pivot).
@@ -657,32 +830,177 @@ impl Scene {
         Self::new(&slots, anim, &CameraParams::default())
     }
 
-    fn set_scale(&mut self, i: usize, scale: f32) {
-        let r = (scale * BASE_RADIUS).max(1e-3);
-        let float_z = self.float_z();
-        let inst = &mut self.solids[i];
-        inst.scale = r;
-        inst.inv_scale = 1.0 / r;
-        inst.center = if self.grounded {
+    /// Solid `i`'s centre at circumradius `r`, before any glide.
+    fn base_center(&self, i: usize, r: f32) -> Vec3A {
+        if self.grounded && self.halo_clearance {
             // Float at a fixed height whatever the size, high enough that the
             // largest halo never dips into the ground.
-            self.ring_pos[i] + Vec3A::new(0.0, 0.0, float_z)
+            self.ring_pos[i] + Vec3A::new(0.0, 0.0, self.float_z())
+        } else if self.grounded {
+            // rest just above the ground at whatever size
+            self.ring_pos[i] + Vec3A::new(0.0, 0.0, r + HOVER)
         } else {
             self.ring_pos[i]
-        };
-    }
-
-    /// Give solid `i` another shape (a solid driven by complexity); its
-    /// place, size and spin carry on.
-    pub fn set_kind(&mut self, i: usize, kind: SolidKind) {
-        if let Some(s) = self.solids.get_mut(i).filter(|s| s.poly.kind() != kind) {
-            s.poly = Polyhedron::new(kind);
         }
     }
 
-    /// Rings: the height every solid's centre floats at.
+    fn set_scale(&mut self, i: usize, scale: f32) {
+        let r = (scale * BASE_RADIUS * self.presence.get(i).copied().unwrap_or(1.0)).max(1e-3);
+        let center = self.base_center(i, r) + self.glide.get(i).copied().unwrap_or(Vec3A::ZERO);
+        let inst = &mut self.solids[i];
+        inst.scale = r;
+        inst.inv_scale = 1.0 / r;
+        inst.center = center;
+    }
+
+    /// Give solid `i` another shape at once; its place, size, spin,
+    /// curvature and truncation carry on.
+    pub fn set_kind(&mut self, i: usize, kind: SolidKind) {
+        if let Some(s) = self.solids.get_mut(i).filter(|s| s.poly.kind() != kind) {
+            s.poly = Polyhedron::new(kind).with_curvature(s.poly.curvature()).with_truncation(s.poly.truncation());
+        }
+        if let Some(p) = self.pending.get_mut(i) {
+            *p = None;
+        }
+    }
+
+    /// Head solid `i` for another shape (a solid driven by complexity, or a
+    /// settings change): it shrinks away and grows back as the new one.
+    pub fn aim_kind(&mut self, i: usize, kind: SolidKind) {
+        if let (Some(s), Some(p)) = (self.solids.get(i), self.pending.get_mut(i)) {
+            *p = (s.poly.kind() != kind).then_some(kind);
+        }
+    }
+
+    /// Head solid `i` for curvature `c`: it bends there smoothly.
+    pub fn aim_curvature(&mut self, i: usize, c: f32) {
+        if let Some(a) = self.curve_aim.get_mut(i) {
+            *a = c;
+        }
+    }
+
+    /// Head solid `i` for truncation factor `t`: its corners are cut smoothly.
+    pub fn aim_truncation(&mut self, i: usize, t: f32) {
+        if let Some(a) = self.trunc_aim.get_mut(i) {
+            *a = t;
+        }
+    }
+
+    /// Set solid `i`'s truncation factor at once, 0 (none) to 1 (every
+    /// vertex cut to its edges' midpoints).
+    pub fn set_truncation(&mut self, i: usize, t: f32) {
+        if let Some(s) = self.solids.get_mut(i) {
+            s.poly.set_truncation(t);
+            self.trunc_aim[i] = s.poly.truncation();
+        }
+    }
+
+    /// Carry on from `old`, the scene before a settings change, instead of
+    /// starting over: each solid keeps its turn, shape, curvature,
+    /// truncation and size and glides from where it was to its new place
+    /// (taking on any new shape, curvature or truncation smoothly); solids
+    /// added grow in; the camera, floor and lights carry on where they were
+    /// and glide to their new settings.
+    pub fn inherit(&mut self, old: &Scene) {
+        let n = self.solids.len().min(old.solids.len());
+        for i in 0..n {
+            self.angles[i] = old.angles[i];
+            self.solids[i].poly = old.solids[i].poly;
+            self.pending[i] = old.pending[i];
+            self.presence[i] = old.presence[i];
+            self.curve_aim[i] = old.curve_aim[i];
+            self.trunc_aim[i] = old.trunc_aim[i];
+            self.size[i] = old.size[i];
+            self.glide[i] = old.solids[i].center - self.base_center(i, old.solids[i].scale);
+        }
+        for i in n..self.solids.len() {
+            self.presence[i] = 0.0;
+        }
+        self.focus = old.focus.filter(|&f| f < self.solids.len());
+        self.rig.carry_phase(&old.rig);
+        self.ground.carry_phase(&old.ground);
+        self.dyn_lights.carry_phase(&old.dyn_lights);
+        self.light_aim = self.light;
+        self.from = Some((old.camera, old.light, 1.0));
+        self.camera = old.camera;
+        self.light = old.light;
+        self.easing = EASE_SECS;
+        for i in 0..self.solids.len() {
+            self.set_scale(i, self.size[i]);
+        }
+        self.refresh_transforms();
+        // the lights from where the solids are, the sun from where it was
+        self.follow_solids(0.0);
+        self.dyn_lights.advance(0.0);
+        self.sun_slot = old.sun_slot.filter(|&i| i < self.solids.len()).or(self.sun_slot);
+        if let (Some(i), Some(was)) = (self.sun_slot, old.dyn_lights.sun()) {
+            self.sun_lag = was.center - self.solids[i].center;
+        }
+        self.place_sun(&[], 0.0);
+        self.locate_lights();
+    }
+
+    /// Move the smooth changes on by `dt`: glides, shape changes, and
+    /// curvature and truncation toward their settings (the camera and light
+    /// in [`Scene::update`], once the rig has moved).
+    fn advance_changes(&mut self, dt: f32) {
+        let fade = 1.0 - Ema::alpha(dt, GLIDE_TAU);
+        for g in &mut self.glide {
+            *g = if g.length_squared() < 1e-8 { Vec3A::ZERO } else { *g * fade };
+        }
+        self.easing = (self.easing - dt).max(0.0);
+        let a = Ema::alpha(dt, SHAPE_TAU);
+        for i in 0..self.solids.len() {
+            if let Some(k) = self.pending[i] {
+                self.presence[i] -= dt / SWAP_SECS;
+                if self.presence[i] <= 0.0 {
+                    self.presence[i] = 0.0;
+                    self.set_kind(i, k);
+                }
+            } else if self.presence[i] < 1.0 {
+                self.presence[i] = (self.presence[i] + dt / SWAP_SECS).min(1.0);
+            }
+            let p = &mut self.solids[i].poly;
+            let (c, ca) = (p.curvature(), self.curve_aim[i]);
+            if c != ca {
+                let next = c + (ca - c) * a;
+                p.set_curvature(if (ca - next).abs() < 0.02 { ca } else { next });
+            }
+            let (t, ta) = (p.truncation(), self.trunc_aim[i]);
+            if t != ta {
+                let next = t + (ta - t) * a;
+                p.set_truncation(if (ta - next).abs() < 0.002 { ta } else { next });
+            }
+        }
+    }
+
+
+    /// `n` dynamic lights moving by `motion`, coloured from `colors` in
+    /// turn, ranging over the layout (out to its extent, from just above
+    /// the floor to above the highest solids). The same `seed`, the same paths.
+    pub fn set_dynamic_lights(&mut self, n: usize, motion: lights::LightMotion, colors: &[u32], seed: u64) {
+        let top = self.centroid.z + 0.5 * self.extent + self.max_radius;
+        let sun = self.dyn_lights.sun();
+        self.dyn_lights = lights::DynLights::new(n, motion, colors, seed, self.centroid, self.extent, (0.4, top.max(2.0)));
+        self.dyn_lights.set_sun(sun);
+        self.follow_solids(0.0);
+        self.dyn_lights.advance(0.0);
+        self.locate_lights();
+    }
+
+    /// Set solid `i`'s curvature, -10 (dished faces) to +10 (a sphere).
+    pub fn set_curvature(&mut self, i: usize, c: f32) {
+        if let Some(s) = self.solids.get_mut(i) {
+            s.poly.set_curvature(c);
+            self.curve_aim[i] = s.poly.curvature();
+        }
+    }
+
+    /// Rings: the height every solid's centre floats at (without the
+    /// minimum floor distance, a full-size solid's, resting on the floor).
     pub fn float_z(&self) -> f32 {
-        self.max_radius * HALO_REACH_MAX + FLOAT_GAP
+        let (k, gap) = floor_reach(self.halo_clearance);
+        self.max_radius * k + gap
     }
 
     /// Where solid `i`'s centre is when it is at full size (rings float at
@@ -775,12 +1093,23 @@ impl Scene {
                 self.size_factor = nearest_factors(self.distance_scale, &self.ring_pos);
             }
         }
+        if let Some(s) = &mut self.solar {
+            s.advance(channels, dt);
+            for (i, p) in self.ring_pos.iter_mut().enumerate() {
+                *p = s.position(i);
+            }
+
+        }
+        self.advance_changes(dt);
+        let ease = if self.easing > 0.0 { Ema::alpha(dt, GLIDE_TAU) } else { 1.0 };
         for i in 0..self.solids.len() {
             let c = channels.get(i).copied().unwrap_or_default();
             let (level, sy, sx) = if c.available { (c.level, c.spin_y, c.spin_x) } else { (0.0, 0.0, 0.0) };
             let scale = (anim.min_scale + (anim.max_scale - anim.min_scale) * level.clamp(0.0, 1.0))
                 * self.size_factor.get(i).copied().unwrap_or(1.0);
-            self.set_scale(i, scale);
+            // (easing after a settings change, else following its input)
+            self.size[i] += (scale - self.size[i]) * ease;
+            self.set_scale(i, self.size[i]);
             let yaw_rate = anim.idle_spin + span * sy.clamp(0.0, 1.0);
             let pitch_rate = 0.5 * anim.idle_spin + span * sx.clamp(0.0, 1.0);
             if let Some(r) = self.spin_rates.get_mut(i) {
@@ -799,7 +1128,21 @@ impl Scene {
             self.rig.fit(&spheres, dt);
         }
         self.camera = self.rig.camera();
+        if let Some((cam, light, w)) = &mut self.from {
+            *w *= 1.0 - Ema::alpha(dt, GLIDE_TAU);
+            if *w < 1e-3 {
+                self.from = None;
+                self.light = self.light_aim;
+            } else {
+                self.camera = blend_camera(self.camera, *cam, *w);
+                self.light = self.light_aim.lerp(*light, *w);
+            }
+        }
         self.ground.advance(dt);
+        self.follow_solids(dt);
+        self.dyn_lights.advance(dt);
+        self.place_sun(channels, dt);
+        self.locate_lights();
     }
 }
 
@@ -809,6 +1152,60 @@ mod tests {
 
     fn full(n: usize) -> Vec<Channel> {
         vec![Channel { available: true, level: 1.0, spin_y: 1.0, spin_x: 1.0, activity: 1.0 }; n]
+    }
+
+    #[test]
+    fn settings_changes_glide_instead_of_starting_over() {
+        let anim = AnimParams::default();
+        let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
+        let mut old = Scene::new(&slots, &anim, &CameraParams::default());
+        for _ in 0..20 {
+            old.update(&full(5), &anim, 0.05);
+        }
+        // another layout, with one more solid
+        let mut more = slots.clone();
+        more.push(SlotLayout { solid: SolidKind::Cube, ring: None });
+        let mut new = Scene::with_layout(&more, &anim, &CameraParams::default(), Layout::Line);
+        new.inherit(&old);
+        for i in 0..5 {
+            assert!((new.solids[i].center - old.solids[i].center).length() < 1e-4, "solid {i} starts where it was");
+            assert_eq!(new.angles[i], old.angles[i], "and turned as it was");
+        }
+        assert!(new.solids[5].scale < 0.01, "a new solid grows in");
+        assert!((new.camera.pos - old.camera.pos).length() < 1e-4, "the camera starts where it was");
+        let ch = full(6);
+        new.update(&ch, &anim, 0.05);
+        let moved = (new.solids[0].center - old.solids[0].center).length();
+        assert!(moved > 1e-4 && new.glide[0].length() > 0.0, "gliding, not jumping: {moved}");
+        for _ in 0..100 {
+            new.update(&ch, &anim, 0.05);
+        }
+        for i in 0..6 {
+            assert!(new.glide[i].length() < 1e-3, "solid {i} arrived");
+            assert!((new.solids[i].scale - anim.max_scale * BASE_RADIUS).abs() < 1e-3, "solid {i} full size");
+        }
+        assert!(new.from.is_none(), "the camera arrived");
+        // shape, curvature and truncation glide to their settings
+        new.aim_kind(0, SolidKind::Dodecahedron);
+        new.aim_curvature(0, 6.0);
+        new.aim_truncation(0, 0.5);
+        new.update(&ch, &anim, 0.05);
+        let p = new.solids[0].poly;
+        assert!(p.curvature() > 0.0 && p.curvature() < 6.0 && p.truncation() > 0.0 && p.truncation() < 0.5, "on the way");
+        assert_eq!(p.kind(), SolidKind::Icosahedron, "the old shape shrinks away first");
+        assert!(new.solids[0].scale < anim.max_scale * BASE_RADIUS);
+        for _ in 0..60 {
+            new.update(&ch, &anim, 0.05);
+        }
+        let p = new.solids[0].poly;
+        assert_eq!(p.kind(), SolidKind::Dodecahedron);
+        assert!((p.curvature() - 6.0).abs() < 1e-4 && (p.truncation() - 0.5).abs() < 1e-6, "{} {}", p.curvature(), p.truncation());
+        assert!((new.solids[0].scale - anim.max_scale * BASE_RADIUS).abs() < 1e-3, "and grows back as the new one");
+        // set_* is at once (snapshots, the speed test)
+        new.set_truncation(1, 0.8);
+        assert_eq!(new.solids[1].poly.truncation(), 0.8);
+        new.update(&ch, &anim, 0.05);
+        assert_eq!(new.solids[1].poly.truncation(), 0.8, "and stays");
     }
 
     #[test]
@@ -970,6 +1367,81 @@ mod tests {
         assert!((s.solids[4].scale - anim.min_scale).abs() < 1e-6);
         let dyaw = (s.angles[4].1 - before.1).rem_euclid(TAU);
         assert!((dyaw - anim.idle_spin).abs() < 1e-5);
+    }
+
+    #[test]
+    fn solar_system_with_and_without_a_sun_light() {
+        let anim = AnimParams::default();
+        let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
+        let lit = |sun| {
+            let arr = Arrangement { layout: Layout::Solar, sun, seed: 2, ..Arrangement::default() };
+            Scene::arranged(&slots, &anim, &CameraParams::default(), &arr)
+        };
+        let plain = lit(false);
+        assert!(plain.dyn_lights.sun().is_none());
+        let s = plain.solar.as_ref().unwrap();
+        let sun_slot = s.roles().iter().position(|r| *r == solar::Role::Sun).unwrap();
+        assert!((plain.solids[sun_slot].center - s.centre).length() < 1e-4, "the largest (first placed) solid in the centre");
+        let mut with = lit(true);
+        let sun = with.dyn_lights.sun().expect("a sun light");
+        assert!((with.light.emission - plain.light.emission * SUN_MAIN_LIGHT).abs() < 1e-4, "main light dimmed");
+        assert!(with.solar.as_ref().unwrap().roles().iter().all(|r| *r != solar::Role::Sun), "every solid orbits");
+        // it breathes with activity, and survives the dynamic lights being set
+        with.set_dynamic_lights(3, lights::LightMotion::Orbit, &[0xff0000], 1);
+        assert_eq!(with.dyn_lights.len(), 4);
+        with.update(&full(5), &anim, 0.1);
+        let busy = with.dyn_lights.sun().unwrap();
+        let power = |l: &lights::DynLight| l.emission * l.radius * l.radius;
+        assert!(power(&busy) > power(&sun), "{busy:?} vs {sun:?}");
+        // it sits in the busiest solid, and glides over when that changes
+        let mut ch = full(5);
+        let settle = |s: &mut Scene, ch: &[Channel]| {
+            for _ in 0..200 {
+                let was = s.dyn_lights.sun().unwrap().center;
+                s.update(ch, &anim, 0.05);
+                assert!((s.dyn_lights.sun().unwrap().center - was).length() < 1.5, "no jumps");
+            }
+        };
+        for busiest in [3, 1] {
+            for (i, c) in ch.iter_mut().enumerate() {
+                c.level = if i == busiest { 0.9 } else { 0.2 };
+            }
+            settle(&mut with, &ch);
+            let sun = with.dyn_lights.sun().unwrap();
+            assert!((sun.center - with.solids[busiest].center).length() < 1e-2, "in solid {busiest}");
+            assert!(sun.is_inside(busiest as u8) && sun.radius < with.solids[busiest].scale);
+        }
+    }
+
+    #[test]
+    fn minimum_floor_distance_can_be_turned_off() {
+        let anim = AnimParams::default();
+        let slots: Vec<SlotLayout> = DEFAULT_SOLIDS.iter().map(|&solid| SlotLayout { solid, ring: None }).collect();
+        for layout in Layout::ALL {
+            let build = |halo_clearance, level| {
+                let arr = Arrangement { layout, halo_clearance, seed: 3, ..Arrangement::default() };
+                let mut s = Scene::arranged(&slots, &anim, &CameraParams::default(), &arr);
+                s.update(&[Channel { available: true, level, spin_y: 0.0, spin_x: 0.0, activity: level }; 5], &anim, 0.1);
+                s
+            };
+            let lowest = |s: &Scene, reach: f32| s.solids.iter().map(|i| i.center.z - i.scale * reach).fold(f32::MAX, f32::min);
+            for level in [0.0, 1.0] {
+                let on = build(true, level);
+                let off = build(false, level);
+                // on: the largest halo (of the largest solid) clears the floor
+                assert!(on.solids.iter().all(|i| i.center.z - on.max_radius * HALO_REACH_MAX >= FLOAT_GAP - 1e-3), "{layout:?} on");
+                // off: the solids themselves still never touch it, and sit lower
+                assert!(lowest(&off, 1.0) >= HOVER - 1e-3, "{layout:?} off: {}", lowest(&off, 1.0));
+                assert!(lowest(&off, 1.0) <= lowest(&on, 1.0) + 1e-4, "{layout:?}: off is no higher");
+            }
+            if layout == Layout::Rings {
+                // off, idle solids rest on the floor instead of hanging in the air
+                let off = build(false, 0.0);
+                assert!((lowest(&off, 1.0) - HOVER).abs() < 1e-4);
+                assert!(lowest(&build(true, 0.0), 1.0) > 1.0, "on: idle solids float well clear");
+                assert!((off.full_size_center(0).z - (off.max_radius + HOVER)).abs() < 1e-4);
+            }
+        }
     }
 
     #[test]

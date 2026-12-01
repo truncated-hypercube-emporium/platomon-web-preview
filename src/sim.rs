@@ -6,7 +6,7 @@
 use std::f64::consts::TAU;
 use std::str::FromStr;
 
-use crate::collector::{IoSample, RawMetrics};
+use crate::collector::{GpuSample, IoSample, RawMetrics, SensorSample};
 
 /// Shape of the overall load over time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,6 +59,12 @@ pub const NICS: [&str; 3] = ["Ethernet", "Wi-Fi", "vEthernet"];
 
 const MB: f64 = 1e6;
 const MEM_TOTAL: u64 = 32 << 30;
+/// The simulated CPU: eight cores, 3.6 GHz base, 5.2 GHz boost; the GPU
+/// clocks up to 2.7 GHz.
+pub const CORES: usize = 8;
+const CPU_BASE_MHZ: f64 = 3600.0;
+const CPU_BOOST_MHZ: f64 = 5200.0;
+const GPU_MAX_MHZ: f64 = 2700.0;
 
 #[derive(Debug, Clone)]
 pub struct Sim {
@@ -185,6 +191,8 @@ impl Sim {
                     alt: Some((*mount).into()),
                     a_bps: (0.2 * MB + 900.0 * MB * disk * share) * (0.4 + 0.6 * noise(self.seed, 40 + i as u64, t)),
                     b_bps: (0.1 * MB + 500.0 * MB * disk * share) * (0.4 + 0.6 * noise(self.seed, 50 + i as u64, t)),
+                    // warms with its share of the recent disk activity
+                    temp: Some((33.0 + [22.0, 14.0, 8.0][i] * self.lagged(3, t) + 2.0 * noise(self.seed, 45 + i as u64, t * 0.05)) as f32),
                 }
             })
             .collect();
@@ -198,10 +206,54 @@ impl Sim {
                     alt: None,
                     a_bps: 0.05 * MB + 110.0 * MB * net * share,
                     b_bps: 0.02 * MB + 25.0 * MB * net * share * (0.5 + noise(self.seed, 70 + i as u64, t)),
+                    temp: None,
                 }
             })
             .collect();
         let sum = |v: &[IoSample], f: fn(&IoSample) -> f64| v.iter().map(f).sum::<f64>();
+
+        // Eight cores around the total: a few busy, the rest lighter, the
+        // busiest one moving round; their average is the total.
+        let mut cores: Vec<f64> = (0..CORES)
+            .map(|k| {
+                let lead = ((t / 7.0) as u64 + k as u64).is_multiple_of(CORES as u64);
+                let w = if lead { 1.6 } else { 0.6 + 0.6 * noise(self.seed, 80 + k as u64, t * 0.7) };
+                (cpu * w).clamp(0.0, 100.0)
+            })
+            .collect();
+        let mean = cores.iter().sum::<f64>() / CORES as f64;
+        if mean > 0.0 {
+            for c in &mut cores {
+                *c = (*c * cpu / mean).clamp(0.0, 100.0);
+            }
+        }
+        // Sensors: temperatures follow the load of the last ~16 s; clocks
+        // boost with load; voltages follow the clocks.
+        let (cpu_heat, gpu_heat) = (self.lagged(1, t), self.lagged(5, t));
+        let cpu_clock = CPU_BASE_MHZ + (CPU_BOOST_MHZ - CPU_BASE_MHZ) * (cpu / 100.0).sqrt() * (0.9 + 0.1 * noise(self.seed, 90, t));
+        let gpu_clock = 300.0 + (GPU_MAX_MHZ - 300.0) * gpu.sqrt() * (0.92 + 0.08 * noise(self.seed, 91, t));
+        let sensors = SensorSample {
+            cpu_temp: Some((36.0 + 52.0 * cpu_heat + 1.5 * noise(self.seed, 92, t * 0.2)) as f32),
+            cpu_clock: Some(cpu_clock as f32),
+            cpu_clock_base: Some(CPU_BASE_MHZ as f32),
+            cpu_volt: Some((0.80 + 0.55 * (cpu_clock - CPU_BASE_MHZ * 0.8) / (CPU_BOOST_MHZ - CPU_BASE_MHZ * 0.8)) as f32),
+            gpu_temp: Some((34.0 + 46.0 * gpu_heat + 1.5 * noise(self.seed, 93, t * 0.2)) as f32),
+            gpu_clock: Some(gpu_clock as f32),
+            gpu_clock_max: Some(GPU_MAX_MHZ as f32),
+            gpu_volt: Some((0.70 + 0.35 * gpu_clock / GPU_MAX_MHZ) as f32),
+        };
+        let gpu_util = (1.0 + 98.0 * gpu) as f32;
+        let gpu_mem_util = (10.0 + 60.0 * gpu) as f32;
+        let gpus = vec![GpuSample {
+            id: "sim-gpu-0".into(),
+            name: "Simulated GPU".into(),
+            util: Some(gpu_util),
+            mem_util: Some(gpu_mem_util),
+            temp: sensors.gpu_temp,
+            clock: sensors.gpu_clock,
+            clock_max: sensors.gpu_clock_max,
+            volt: sensors.gpu_volt,
+        }];
 
         RawMetrics {
             seq: self.seq,
@@ -214,11 +266,21 @@ impl Sim {
             disk_write_bps: Some(sum(&disks, |d| d.b_bps)),
             net_rx_bps: Some(sum(&nics, |n| n.a_bps)),
             net_tx_bps: Some(sum(&nics, |n| n.b_bps)),
-            gpu_util: Some((1.0 + 98.0 * gpu) as f32),
-            gpu_mem_util: Some((10.0 + 60.0 * gpu) as f32),
+            gpu_util: Some(gpu_util),
+            gpu_mem_util: Some(gpu_mem_util),
+            cpu_cores: cores.iter().map(|&c| c as f32).collect(),
+            sensors,
+            gpus,
             disks,
             nics,
         }
+    }
+
+    /// Component `ch`'s level averaged over the last ~16 s: what a sensor
+    /// that warms and cools slowly would follow.
+    fn lagged(&self, ch: u64, t: f64) -> f64 {
+        let n = 8;
+        (0..n).map(|k| self.comp(ch, (t - 2.0 * k as f64).max(0.0), self.envelope((t - 2.0 * k as f64).max(0.0)))).sum::<f64>() / n as f64
     }
 }
 
