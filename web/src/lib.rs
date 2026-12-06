@@ -147,6 +147,7 @@ fn camera_params(c: &Config) -> CameraParams {
         focus_zoom: c.focus_zoom,
         focus_tau: c.focus_tau,
         auto_distance: c.auto_distance,
+        fov: c.camera_fov,
     }
 }
 
@@ -173,6 +174,7 @@ impl App {
             .with_ground(&cfg.ground_params());
         scene.set_dynamic_lights(cfg.dyn_lights as usize, cfg.dyn_motion, &cfg.dyn_light_colors(), cfg.seed.unwrap_or(0));
         scene.dyn_lights.set_look(cfg.dyn_style, cfg.dyn_intensity);
+        scene.set_bursting(&SlotSpec::bursting(&slots), cfg.explode_radius);
         let drives = Drives::new(&SlotSpec::drives(&slots), cfg.delta_period);
         let metrics = MetricsState::new(&cfg, drives.sources());
         let weights = drives.weights(&cfg.weights);
@@ -242,6 +244,8 @@ impl App {
         c.dyn_style = new.dyn_style;
         c.dyn_intensity = new.dyn_intensity;
         c.dyn_react = new.dyn_react;
+        c.explode_radius = new.explode_radius;
+        self.scene.set_bursting(&SlotSpec::bursting(&self.slots), c.explode_radius);
         self.scene.dyn_lights.set_look(c.dyn_style, c.dyn_intensity);
         c.halo_color = new.halo_color;
         c.color = new.color.clone();
@@ -294,6 +298,11 @@ impl App {
             c.bg_tri_colors = new.bg_tri_colors;
             c.bg_cell_edge = new.bg_cell_edge;
             c.bg_cell_cycle = new.bg_cell_cycle;
+            c.bg_fractal = new.bg_fractal;
+            c.bg_zoom = new.bg_zoom;
+            c.bg_zoom_rate = new.bg_zoom_rate;
+            c.bg_cycle = new.bg_cycle;
+            c.bg_sound = new.bg_sound;
             debug_assert_eq!(c.ground_params(), ground, "every ground setting copied");
         }
         self.target = self.target.clamp(c.fps_min, c.fps_max);
@@ -331,6 +340,13 @@ impl App {
         self.halo_time = 0.0;
     }
 
+    /// Sound tuning (see [`set_sound_tuning`]) and how fast the sound
+    /// metrics follow, seconds.
+    pub fn set_sound_tuning(&mut self, tuning: platomon::audio::SoundTuning, response: f32) {
+        self.sound.tuning = tuning;
+        self.metrics.set_sound_response(response);
+    }
+
     pub fn sound(&self) -> &SoundHalo {
         &self.sound
     }
@@ -357,6 +373,11 @@ impl App {
             self.metrics.ingest(&raw);
             self.since_sample = 0.0;
         }
+        // Sound first: the sound metrics hear it, the floor listens to it, and
+        // its per-solid bands are the colour values for `color_by = "sound"`.
+        let halo = self.sound.next((dt - std::mem::take(&mut self.halo_time)).max(0.0));
+        let heard = self.sound.heard();
+        self.metrics.hear(|_| heard, dt);
         self.metrics.tick(dt);
         self.drives.tick(&self.metrics, dt);
         // shape, curvature and truncation: each glides to its setting
@@ -374,10 +395,10 @@ impl App {
         let a = if self.cfg.fps_invert { 1.0 - self.activity } else { self.activity };
         let want = activity_to_fps(a, self.cfg.fps_min, self.cfg.fps_max, self.cfg.fps_curve);
         self.target = slew_limit(self.target, want, self.cfg.fps_slew, dt).clamp(self.cfg.fps_min, self.cfg.fps_max);
+        if heard.is_some() && self.scene.ground.listens() {
+            self.scene.ground.hear(self.sound.loud, self.sound.place, dt);
+        }
         self.scene.update(channels, &self.anim, dt);
-        // Sound first: its per-solid bands are the colour values for
-        // `color_by = "sound"`.
-        let halo = self.sound.next((dt - std::mem::take(&mut self.halo_time)).max(0.0));
         // Light reactivity: loudness sets the dynamic lights' brightness and
         // pitch their colour (as the screensaver does with its output device).
         let react = self.cfg.dyn_react && self.sound.source != Source::Off && self.scene.dyn_lights.moving() > 0;
@@ -577,6 +598,8 @@ struct Host {
     tune_rate: f32,
     tune_wav: Vec<u8>,
     tune_window: Vec<f32>,
+    /// Sound tuning and the sound metrics' response time, kept across restarts.
+    tuning: Option<(platomon::audio::SoundTuning, f32)>,
     /// Tag block scale and font, kept across restarts.
     tag_style: (u8, u32),
     /// Samples written by the page (see [`audio_buffer`]).
@@ -619,6 +642,9 @@ pub extern "C" fn configure(len: usize, restart: u32) -> u32 {
                         app.set_sound(src, wide, bands);
                         let (scale, font) = h.tag_style;
                         app.set_tag_style(scale, font);
+                        if let Some((t, r)) = h.tuning {
+                            app.set_sound_tuning(t, r);
+                        }
                         h.app = Some(app);
                     }
                 }
@@ -727,6 +753,27 @@ pub extern "C" fn chiptune_stop() {
     HOST.with_borrow_mut(|h| {
         h.tune = Vec::new();
         h.tune_wav = Vec::new();
+    })
+}
+
+/// Sound tuning, applied before the halo, the lights, the floor and the sound
+/// metrics follow the sound: `gain` (sensitivity, ×), a gate `gate_db`
+/// decibels below full scale (0 = none), the bass / mid / treble levels (×),
+/// and the sound metrics' response time `response_ms`.
+#[unsafe(no_mangle)]
+pub extern "C" fn set_sound_tuning(gain: f32, gate_db: u32, bass: f32, mid: f32, treble: f32, response_ms: u32) {
+    HOST.with_borrow_mut(|h| {
+        let ok = |v: f32, hi: f32| if v.is_finite() { v.clamp(0.0, hi) } else { 1.0 };
+        let t = platomon::audio::SoundTuning {
+            gain: ok(gain, 20.0),
+            gate: platomon::audio::SoundTuning::gate_of_db(gate_db.min(90) as u8),
+            parts: [ok(bass, 4.0), ok(mid, 4.0), ok(treble, 4.0)],
+        };
+        let response = response_ms.clamp(1, 5000) as f32 / 1000.0;
+        h.tuning = Some((t, response));
+        if let Some(app) = h.app.as_mut() {
+            app.set_sound_tuning(t, response);
+        }
     })
 }
 
@@ -986,6 +1033,42 @@ mod tests {
         assert!(s.meter.0 > 0.7, "peak {:?}", s.meter);
         assert!(s.meter.1 > 0.3, "60 Hz counts as bass {:?}", s.meter);
         assert!(s.last().unwrap().factor > 1.2 && s.factors().is_empty());
+    }
+
+    #[test]
+    fn sound_metrics_bounce_fractal_explode_cameras() {
+        // Sound metrics follow the page's sound; a gate above it silences them.
+        let toml = "show = [\"sound\", \"sound-bass\", \"sound-treble\", \"sound-pitch\"]\nshow_stats = true\n";
+        let mut a = app(toml);
+        a.set_sound(Source::Sim, HALO_SWINGS[0], true);
+        for _ in 0..40 {
+            a.frame(0.05, 80, 24, 20.0, 0.01);
+        }
+        let levels: Vec<f32> = a.drives.channels().iter().map(|c| c.level).collect();
+        assert!(levels.iter().all(|&l| l > 0.0), "sound metrics hear the track: {levels:?}");
+        let gate = platomon::audio::SoundTuning { gate: 2.0, ..Default::default() };
+        a.set_sound_tuning(gate, 0.05);
+        for _ in 0..60 {
+            a.frame(0.05, 80, 24, 20.0, 0.01);
+        }
+        let gated: Vec<f32> = a.drives.channels().iter().take(3).map(|c| c.level).collect();
+        assert!(gated.iter().all(|&l| l < 0.05), "gated: {gated:?}");
+        // Bounce layout, fractal floor zooming and pulsing with the sound, an
+        // exploding solid, looping cameras with a wide field of view.
+        for cam in ["pendulum", "figure8", "swoop", "ellipse"] {
+            let toml = format!(
+                "layout = \"bounce\"\nbounce_mode = \"wave\"\ncamera = \"{cam}\"\ncamera_fov = 60.0\nbg_pattern = \"fractal\"\n\
+                 bg_fractal = \"mandelbrot\"\nbg_zoom = true\nbg_sound = \"pulse\"\nexplode_radius = 1.0\n\
+                 bindings = [\"auto|cpu@explode|cpu|off|off\", \"auto|ram|ram|off|off\"]\n"
+            );
+            let mut b = app(&toml);
+            b.set_sound(Source::Sim, HALO_SWINGS[0], true);
+            for _ in 0..8 {
+                assert_eq!(b.frame(0.1, 80, 24, 10.0, 0.01).lines().count(), 24, "{cam}");
+            }
+            assert!(b.scene.ground.listens(), "the floor listens");
+            assert_eq!(platomon::config::SlotSpec::bursting(&b.slots), [true, false]);
+        }
     }
 
     #[test]

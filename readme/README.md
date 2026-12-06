@@ -73,6 +73,16 @@ to +10 round) and *Truncation* reshape every solid, and Apply now glides: solids
 they were to their new places instead of starting over. *Dynamic mode* changes one visible
 setting of the look every 5 to 15 s, as the screensaver's does.
 
+**Sound everywhere** (from platomon-scr): the metrics `sound`, `sound-bass`, `sound-mid`,
+`sound-treble` and `sound-pitch` let the Sound source drive solids like any other metric (the
+desktop program has no sound meter); *Sensitivity*, *Gate* and the bass / mid / treble levels
+tune what the halo, the lights, the floor and these metrics hear. The floor can *follow the
+sound* (pulse, beat or pitch) and cycle its colours. Also new: the *bounce* layout, the *Fractal*
+floor (Julia, Mandelbrot, Burning Ship, Newton, Sierpinski) with an infinite zoom, the camera's
+field of view, looping camera tracks (pendulum, figure 8, swoop, ellipse), and exploding solids
+(`SIZE@explode` in *Per-solid inputs*: over the top tenth of its size the solid bursts into its
+faces).
+
 **Simulated sensors**: the simulated machine also reports CPU and GPU temperatures (following the
 load of the last ~16 s), clocks (3.6 GHz base, 5.2 GHz boost) and voltages, disk temperatures,
 and 8 cores (`cpu:0`..`cpu:7`, or *Split CPU into cores*). On the desktop these come from this

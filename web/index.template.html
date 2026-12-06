@@ -174,6 +174,11 @@ const METRICS = [
   { key: "disk-temp", def: "rhombicuboctahedron", on: false, note: "hottest disk" },
   { key: "disk-temp:C:\\", def: "rhombicuboctahedron", on: false },
   ...[0, 1, 2, 3, 4, 5, 6, 7].map(n => ({ key: "cpu:" + n, def: "icosahedron", on: false, note: "one core" })),
+  { key: "sound", def: "truncated-icosahedron", on: false, note: "loudness of the Sound source" },
+  { key: "sound-bass", def: "cube", on: false, note: "bass, up to 250 Hz" },
+  { key: "sound-mid", def: "octahedron", on: false, note: "mid range, 250 Hz to 4 kHz" },
+  { key: "sound-treble", def: "icosahedron", on: false, note: "treble, from 4 kHz" },
+  { key: "sound-pitch", def: "dodecahedron", on: false, note: "where the sound sits: bass 0, treble 1" },
 ];
 const RAMPS = { default: " .,:;-~=+*ox#%&@", classic: " .:-=+*#%@", "32-level": " `-.':\"~=*+c7ix5ah6HmB80$MWNQg&@", blocks: " ░▒▓█", dots: " ·:∙•●" };
 const SOUND_SOURCES = ["off", "simulated music", "microphone", "chiptune"];
@@ -189,14 +194,22 @@ const SECTIONS = [
     { id: "manual", label: "Manual load", type: "range", min: 0, max: 1, step: 0.01, init: 0.5, fmt: v => Math.round(v * 100) + "%" },
     { id: "simseed", label: "Seed", type: "number", min: 0, max: 99999, step: 1, init: 1 },
   ]},
-  { title: "Sound halo", kind: "sound", open: true, fields: [
+  { title: "Sound & halo", kind: "sound", open: true, fields: [
     { id: "sound_source", label: "Sound source", type: "select", options: SOUND_SOURCES, init: "simulated music" },
     { id: "volume", label: "Chiptune volume", type: "range", min: 0, max: 1, step: 0.05, init: 0.5, fmt: v => Math.round(v * 100) + "%" },
     { id: "halo_wide", label: "Size swing", type: "select", options: ["±10%", "±30%", "±60%"], init: "±10%" },
     { id: "halo_bands", label: "Bounce source", type: "select", options: ["by frequency", "overall level"], init: "by frequency" },
+    { id: "sound_gain", label: "Sensitivity", type: "range", min: 0.25, max: 8, step: 0.25, init: 1, fmt: v => "×" + v },
+    { id: "sound_gate", label: "Gate", type: "range", min: 0, max: 60, step: 1, init: 0, fmt: v => v == 0 ? "off" : "−" + v + " dB" },
+    { id: "sound_bass", label: "Bass level", type: "range", min: 0, max: 3, step: 0.05, init: 1, fmt: v => "×" + v },
+    { id: "sound_mid", label: "Mid level", type: "range", min: 0, max: 3, step: 0.05, init: 1, fmt: v => "×" + v },
+    { id: "sound_treble", label: "Treble level", type: "range", min: 0, max: 3, step: 0.05, init: 1, fmt: v => "×" + v },
+    { id: "sound_response", label: "Metric response", type: "range", min: 20, max: 1000, step: 10, init: 100, fmt: v => v + " ms" },
   ], hint: "A second wireframe of each solid, 1.2× its size, grows with the sound level; its brightness follows the bass; tags keep clear of its largest size. " +
            "By frequency: the simplest solid hears the bass, the most complex the treble. " +
-           "Desktop: the platomon-scr screensaver (sound, halo_wide, halo_bands)." },
+           "Sensitivity, gate and the bass / mid / treble levels apply to everything that follows the sound: the halo, " +
+           "the lights, the floor and the sound metrics (sound, sound-bass, -mid, -treble, -pitch in the metrics table). " +
+           "Desktop: the platomon-scr screensaver (sound, halo_wide, halo_bands and its Inputs dialog)." },
   { title: "Display", kind: "live", open: true, fields: [
     { id: "dynamic", label: "Dynamic mode", type: "check", init: false, kind: "view" },
     { id: "font", label: "Font size", type: "range", min: 4, max: 24, step: 1, init: 6, kind: "view", fmt: v => v + " px" },
@@ -248,16 +261,19 @@ const SECTIONS = [
   ]},
   { title: "Background", kind: "live", fields: [
     { id: "bg_lum", label: "Luminosity", type: "range", min: 0, max: 10, step: 0.5, init: 0, def: 5, flag: "--bg-lum", fmt: v => v == 0 ? "off" : v },
-    { id: "bg_pattern", label: "Pattern", type: "select", options: ["solid","checker","diamond","brick","triangles","hex","radial","quasicrystal","rain","ocean","julia","carpet","clouds","polka","voronoi"], init: "solid", def: "solid", flag: "--bg-pattern" },
+    { id: "bg_pattern", label: "Pattern", type: "select", options: ["solid","checker","diamond","brick","triangles","hex","radial","quasicrystal","rain","ocean","fractal","carpet","clouds","polka","voronoi"], init: "solid", def: "solid", flag: "--bg-pattern" },
     { id: "bg_waves", label: "Waves", type: "range", min: 3, max: 24, step: 1, init: 7, def: 7, flag: "--bg-waves", fmt: v => v + "-fold", pattern: ["quasicrystal"] },
-    { id: "bg_wave_speed", label: "Flow speed", type: "range", min: -3, max: 3, step: 0.1, init: 0.6, def: 0.6, flag: "--bg-wave-speed", fmt: v => v + " rad/s", pattern: ["quasicrystal","rain","ocean","julia","clouds"] },
+    { id: "bg_wave_speed", label: "Flow speed", type: "range", min: -3, max: 3, step: 0.1, init: 0.6, def: 0.6, flag: "--bg-wave-speed", fmt: v => v + " rad/s", pattern: ["quasicrystal","rain","ocean","fractal","clouds"] },
     { id: "bg_drops", label: "Raindrops", type: "range", min: 1, max: 48, step: 1, init: 12, def: 12, flag: "--bg-drops", pattern: ["rain"] },
     { id: "bg_ripple", label: "Ripple spacing", type: "range", min: 0.2, max: 4, step: 0.05, init: 0.9, def: 0.9, flag: "--bg-ripple", fmt: v => v + " tiles", pattern: ["rain"] },
     { id: "bg_drop_life", label: "Ring life", type: "range", min: 0.5, max: 30, step: 0.5, init: 4.5, def: 4.5, flag: "--bg-drop-life", fmt: v => v + " s", pattern: ["rain"] },
     { id: "bg_wind", label: "Wind direction", type: "range", min: 0, max: 359, step: 1, init: 30, def: 30, flag: "--bg-wind", fmt: v => v + "°", pattern: ["ocean"] },
     { id: "bg_chop", label: "Chop", type: "range", min: 0, max: 2, step: 0.05, init: 0.6, def: 0.6, flag: "--bg-chop", pattern: ["ocean"] },
-    { id: "bg_julia_iter", label: "Iterations", type: "range", min: 4, max: 128, step: 1, init: 28, def: 28, flag: "--bg-julia-iter", pattern: ["julia"] },
-    { id: "bg_julia_shape", label: "Julia shape", type: "range", min: 0.3, max: 1.2, step: 0.0005, init: 0.7885, def: 0.7885, flag: "--bg-julia-shape", pattern: ["julia"] },
+    { id: "bg_fractal", label: "Fractal", type: "select", options: ["julia","mandelbrot","burningship","newton","sierpinski"], init: "julia", def: "julia", flag: "--bg-fractal", pattern: ["fractal"] },
+    { id: "bg_julia_iter", label: "Iterations", type: "range", min: 4, max: 128, step: 1, init: 28, def: 28, flag: "--bg-julia-iter", pattern: ["fractal"] },
+    { id: "bg_julia_shape", label: "Julia shape", type: "range", min: 0.3, max: 1.2, step: 0.0005, init: 0.7885, def: 0.7885, flag: "--bg-julia-shape", pattern: ["fractal"] },
+    { id: "bg_zoom", label: "Infinite zoom", type: "check", init: false, def: false, flag: "--bg-zoom", pattern: ["fractal"] },
+    { id: "bg_zoom_rate", label: "Zoom speed", type: "range", min: 0.5, max: 60, step: 0.5, init: 6, def: 6, flag: "--bg-zoom-rate", fmt: v => v + " ×2/min", pattern: ["fractal"] },
     { id: "bg_carpet_levels", label: "Carpet levels", type: "range", min: 1, max: 8, step: 1, init: 5, def: 5, flag: "--bg-carpet-levels", pattern: ["carpet"] },
     { id: "bg_octaves", label: "Octaves", type: "range", min: 1, max: 10, step: 1, init: 5, def: 5, flag: "--bg-octaves", pattern: ["clouds"] },
     { id: "bg_roughness", label: "Roughness", type: "range", min: 0.1, max: 0.9, step: 0.05, init: 0.5, def: 0.5, flag: "--bg-roughness", pattern: ["clouds"] },
@@ -268,6 +284,10 @@ const SECTIONS = [
     { id: "bg_dot_size", label: "Dot size", type: "range", min: 0.05, max: 4, step: 0.05, init: 0.5, def: 0.5, flag: "--bg-dot-size", fmt: v => v + " tiles", pattern: ["polka"] },
     { id: "bg_dot_spacing", label: "Dot spacing", type: "range", min: 0.25, max: 8, step: 0.05, init: 1, def: 1, flag: "--bg-dot-spacing", fmt: v => v + " tiles", pattern: ["polka"] },
     { id: "bg_dot_variability", label: "Dot variability", type: "range", min: 0, max: 1, step: 0.05, init: 0, def: 0, flag: "--bg-dot-variability", pattern: ["polka"] },
+    { id: "bg_cycle", label: "Colour cycling", type: "range", min: -60, max: 60, step: 1, init: 0, def: 0, flag: "--bg-cycle", fmt: v => v == 0 ? "off" : v + " /min",
+      pattern: ["checker","diamond","brick","triangles","hex","radial","quasicrystal","rain","ocean","fractal","carpet","clouds","polka","voronoi"] },
+    { id: "bg_sound", label: "Follow the sound", type: "select", options: ["off","pulse","beat","pitch"], init: "off", def: "off", flag: "--bg-sound",
+      pattern: ["checker","diamond","brick","triangles","hex","radial","quasicrystal","rain","ocean","fractal","carpet","clouds","polka","voronoi"] },
     { id: "bg_invert_half", label: "Invert half", type: "check", init: false, def: false, flag: "--bg-invert-half", pattern: ["polka"] },
     { id: "bg_contrast", label: "Contrast", type: "range", min: 0, max: 1, step: 0.05, init: 0.5, def: 0.5, flag: "--bg-contrast" },
     { id: "bg_scale", label: "Tile size", type: "range", min: 0.2, max: 5, step: 0.1, init: 1, def: 1, flag: "--bg-scale" },
@@ -291,12 +311,21 @@ const SECTIONS = [
     { id: "min_scale", label: "Min scale", type: "range", min: 0.05, max: 1, step: 0.05, init: 0.45, def: 0.45 },
     { id: "max_scale", label: "Max scale", type: "range", min: 0.1, max: 1, step: 0.05, init: 1, def: 1 },
     { id: "idle_spin", label: "Idle spin", type: "range", min: 0, max: 2, step: 0.05, init: 0.15, def: 0.15, fmt: v => v + " r/s" },
+    { id: "explode_radius", label: "Explosion radius", type: "range", min: 0, max: 2, step: 0.05, init: 0.75, def: 0.75, flag: "--explode-radius", fmt: v => v + " diameters" },
     { id: "max_spin", label: "Max spin", type: "range", min: 0, max: 8, step: 0.1, init: 3, def: 3, fmt: v => v + " r/s" },
   ]},
   { title: "Scene & camera", kind: "restart", fields: [
     { id: "metrics", type: "metrics" },
-    { id: "layout", label: "Layout", type: "select", options: ["rings","sphere","line","stack","orbit","solar"], init: "rings", def: "rings", flag: "--layout" },
+    { id: "layout", label: "Layout", type: "select", options: ["rings","sphere","line","stack","orbit","solar","bounce"], init: "rings", def: "rings", flag: "--layout" },
     { id: "solar_sun", label: "Sun in the busiest", type: "check", init: false, def: false, flag: "--solar-sun", layout: ["solar"] },
+    { id: "solar_planet_inner", label: "Inner planet size", type: "range", min: 0.1, max: 1, step: 0.05, init: 0.85, def: 0.85, flag: "--solar-planet-inner", fmt: v => Math.round(v * 100) + "% of sun", layout: ["solar"] },
+    { id: "solar_planet_outer", label: "Outer planet size", type: "range", min: 0.1, max: 1, step: 0.05, init: 0.45, def: 0.45, flag: "--solar-planet-outer", fmt: v => Math.round(v * 100) + "% of sun", layout: ["solar"] },
+    { id: "solar_moon", label: "Moon size", type: "range", min: 0.1, max: 1, step: 0.05, init: 0.6, def: 0.6, flag: "--solar-moon", fmt: v => Math.round(v * 100) + "% of planet", layout: ["solar"] },
+    { id: "bounce_mode", label: "Bounce paths", type: "select", options: ["centre","offset","both","wave","together"], init: "centre", def: "centre", flag: "--bounce-mode", layout: ["bounce"] },
+    { id: "bounce_height", label: "Hop height", type: "range", min: 0.5, max: 12, step: 0.5, init: 4, def: 4, flag: "--bounce-height", layout: ["bounce"] },
+    { id: "bounce_period", label: "Hop time", type: "range", min: 0.5, max: 8, step: 0.1, init: 2.5, def: 2.5, flag: "--bounce-period", fmt: v => v + " s", layout: ["bounce"] },
+    { id: "bounce_offset", label: "Offset", type: "range", min: 0.1, max: 0.9, step: 0.05, init: 0.5, def: 0.5, flag: "--bounce-offset", layout: ["bounce"] },
+    { id: "bounce_response", label: "Load sets height", type: "range", min: 0, max: 1, step: 0.05, init: 0.5, def: 0.5, flag: "--bounce-response", layout: ["bounce"] },
     { id: "split_cpu", label: "Split CPU into cores", type: "check", init: false, def: false, flag: "--split-cpu" },
     { id: "curvature", label: "Curvature", type: "range", min: -10, max: 10, step: 0.5, init: 0, def: 0, flag: "--curvature", fmt: v => v == 0 ? "flat" : v < 0 ? v + " (dished)" : "+" + v + " (round)" },
     { id: "truncation", label: "Truncation", type: "range", min: 0, max: 1, step: 0.01, init: 0, def: 0, flag: "--truncation", fmt: v => v == 0 ? "none" : v },
@@ -311,7 +340,8 @@ const SECTIONS = [
     { id: "orbit_variation", label: "Variation", type: "range", min: 0, max: 1, step: 0.05, init: 0.3, def: 0.3, flag: "--orbit-variation", layout: ["orbit"] },
     { id: "bindings", label: "Per-solid inputs", type: "text", init: "", def: "", flag: "--bind", placeholder: "auto|cpu|delta:ram|cpu|off ; ..." },
     { id: "delta_period", label: "Delta period", type: "range", min: 1, max: 600, step: 1, init: 10, def: 10, flag: "--delta-period", fmt: v => v + " s" },
-    { id: "camera", label: "Camera", type: "select", options: ["static","orbit","focus","tilt","resonance"], init: "orbit", def: "static", flag: "--camera" },
+    { id: "camera", label: "Camera", type: "select", options: ["static","orbit","focus","tilt","resonance","pendulum","figure8","swoop","ellipse"], init: "orbit", def: "static", flag: "--camera" },
+    { id: "camera_fov", label: "Field of view", type: "range", min: 10, max: 120, step: 1, init: 30, def: 30, flag: "--camera-fov", fmt: v => v + "°" },
     { id: "auto_distance", label: "Auto distance", type: "check", init: false, def: false, flag: "--auto-distance" },
     { id: "focus_zoom", label: "Focus zoom", type: "range", min: 0, max: 1, step: 0.05, init: 0.6, def: 0.6, flag: "--focus-zoom" },
     { id: "focus_tau", label: "Focus glide", type: "range", min: 0.1, max: 10, step: 0.1, init: 1.5, def: 1.5, flag: "--focus-tau", fmt: v => v + " s" },
@@ -367,6 +397,10 @@ function tomlFor(v, rows, seed) {
          "color_reverse = " + !!v.color_reverse, "halo_color = " + q(v.halo_color),
          "layout = " + q(v.layout), "solar_sun = " + !!v.solar_sun, "split_cpu = " + !!v.split_cpu,
          "curvature = " + num(v.curvature), "truncation = " + num(v.truncation), "floor_clearance = " + !!v.floor_clearance,
+         "solar_planet_inner = " + num(v.solar_planet_inner), "solar_planet_outer = " + num(v.solar_planet_outer), "solar_moon = " + num(v.solar_moon),
+         "bounce_mode = " + q(v.bounce_mode), "bounce_height = " + num(v.bounce_height), "bounce_period = " + num(v.bounce_period),
+         "bounce_offset = " + num(v.bounce_offset), "bounce_response = " + num(v.bounce_response),
+         "camera_fov = " + num(v.camera_fov), "explode_radius = " + num(v.explode_radius),
          "dyn_lights = " + int(v.dyn_lights), "dyn_motion = " + q(v.dyn_motion), "dyn_palette = " + q(v.dyn_palette),
          "dyn_style = " + q(v.dyn_style), "dyn_intensity = " + num(v.dyn_intensity), "dyn_react = " + !!v.dyn_react,
          "ordering = " + q(v.ordering), "spacing = " + num(v.spacing), "distance_scale = " + num(v.distance_scale),
@@ -389,7 +423,9 @@ function tomlFor(v, rows, seed) {
          "bg_roughness = " + num(v.bg_roughness), "bg_sectors = " + int(v.bg_sectors), "bg_dot_size = " + num(v.bg_dot_size),
          "bg_dot_spacing = " + num(v.bg_dot_spacing), "bg_dot_variability = " + num(v.bg_dot_variability),
          "bg_invert_half = " + !!v.bg_invert_half, "bg_tri_colors = " + int(v.bg_tri_colors),
-         "bg_cell_edge = " + num(v.bg_cell_edge), "bg_cell_cycle = " + num(v.bg_cell_cycle));
+         "bg_cell_edge = " + num(v.bg_cell_edge), "bg_cell_cycle = " + num(v.bg_cell_cycle),
+         "bg_fractal = " + q(v.bg_fractal), "bg_zoom = " + !!v.bg_zoom, "bg_zoom_rate = " + num(v.bg_zoom_rate),
+         "bg_cycle = " + num(v.bg_cycle), "bg_sound = " + q(v.bg_sound));
   L.push("min_scale = " + num(v.min_scale), "max_scale = " + num(v.max_scale), "idle_spin = " + num(v.idle_spin),
          "max_spin = " + num(v.max_spin), "smoothing_tau = " + num(v.smoothing_tau), "poll_hz = " + num(v.poll_hz));
   const solids = shown.filter(r => r.solid !== r.def), rings = shown.filter(r => r.ring !== "auto");
@@ -545,6 +581,11 @@ function sendTagStyle() {
   W.set_tag_style(["1×", "2×", "3×"].indexOf(values.tag_size) + 1, ["strokes", "hash", "dots", "stars", "at", "bricks"].indexOf(values.tag_font));
 }
 
+function sendTuning() {
+  W.set_sound_tuning(Number(values.sound_gain), Number(values.sound_gate), Number(values.sound_bass),
+    Number(values.sound_mid), Number(values.sound_treble), Number(values.sound_response));
+}
+
 async function sendSound(sourceChanged) {
   const src = values.sound_source;
   if (audio && audio.el) audio.el.volume = Number(values.volume);
@@ -616,10 +657,11 @@ function metricsControl() {
   });
   t.append(tb); wrap.append(t);
   const h = document.createElement("div"); h.className = "hint";
-  h.textContent = "Max 16 metrics. Simulated adapters: Ethernet, Wi-Fi, vEthernet; disks C:\\ D:\\ E:\\. " +
+  h.textContent = "Sound metrics follow the Sound source (one mono stream: sound:left and the like hear the same). Max 16 metrics. Simulated adapters: Ethernet, Wi-Fi, vEthernet; disks C:\\ D:\\ E:\\. " +
     "Simulated CPU: 8 cores (cpu:0 to cpu:7), 3.6 GHz base, 5.2 GHz boost; temperatures follow the load of the last ~16 s. " +
     "Per-solid inputs (below) replace this table: one SHAPE|SIZE|SPIN|COLOUR|COMPLEXITY per solid, separated by ';' (max 12); " +
-    "an input is a metric, delta:METRIC (its change over the delta period) or off.";
+    "an input is a metric, delta:METRIC (its change over the delta period) or off; SIZE@explode (e.g. cpu@explode) " +
+    "makes the solid burst into flying faces over the top tenth of its size.";
   wrap.append(h);
   return wrap;
 }
@@ -666,9 +708,9 @@ function syncControls() {
   for (const id of ["tag_size", "tag_font"]) $("f-" + id).disabled = !values.tags || !values.tag_blocks;
   $("f-auto_distance").disabled = values.camera === "focus";
   for (const id of ["focus_zoom", "focus_tau"]) $("f-" + id).disabled = values.camera !== "focus";
-  for (const id of ["orbit_period", "orbit_dir", "orbit_bob", "orbit_radius", "orbit_height"]) $("f-" + id).disabled = !["orbit", "tilt", "resonance"].includes(values.camera);
+  for (const id of ["orbit_period", "orbit_dir", "orbit_bob", "orbit_radius", "orbit_height"]) $("f-" + id).disabled = ["static", "focus"].includes(values.camera);
   $("f-manual").disabled = values.profile !== "manual";
-  for (const id of ["halo_wide", "halo_bands"]) $("f-" + id).disabled = values.sound_source === "off";
+  for (const id of ["halo_wide", "halo_bands", "sound_gain", "sound_gate", "sound_bass", "sound_mid", "sound_treble", "sound_response"]) $("f-" + id).disabled = values.sound_source === "off";
   $("f-volume").disabled = values.sound_source !== "chiptune";
   for (const id of ["dyn_motion", "dyn_palette", "dyn_style", "dyn_intensity", "dyn_react"]) $("f-" + id).disabled = Number(values.dyn_lights) === 0;
   document.querySelectorAll("table.metrics tbody tr").forEach(tr => {
@@ -712,7 +754,7 @@ function onChange(f) {
   if (f.id === "min_scale" && values.max_scale < values.min_scale) values.max_scale = values.min_scale;
   if (f.id === "max_scale" && values.min_scale > values.max_scale) values.min_scale = values.max_scale;
   if (f.kind === "sim") sendSim();
-  if (f.kind === "sound") sendSound(f.id === "sound_source");
+  if (f.kind === "sound") { if (f.id.startsWith("sound_") && f.id !== "sound_source") sendTuning(); else sendSound(f.id === "sound_source"); }
   if (f.id === "tag_size" || f.id === "tag_font") sendTagStyle();
   if (f.id === "dynamic") scheduleDynamic();
   if (f.id === "font" || f.id === "char_auto") measure();
@@ -910,7 +952,7 @@ $("toggle").onclick = () => $("panel").classList.toggle("hidden");
 $("mode-live").onclick = () => setMode(true);
 $("mode-manual").onclick = () => setMode(false);
 $("apply").onclick = applyRestart;
-$("reset").onclick = () => { initValues(); measure(); buildUI(); sendSim(); sendSound(true); sendTagStyle(); applyRestart(); };
+$("reset").onclick = () => { initValues(); measure(); buildUI(); sendSim(); sendSound(true); sendTuning(); sendTagStyle(); applyRestart(); };
 $("copy-cli").onclick = () => navigator.clipboard?.writeText($("cli").value);
 $("copy-toml").onclick = () => navigator.clipboard?.writeText($("toml").value);
 let resizeTimer = 0;
@@ -927,6 +969,7 @@ window.addEventListener("resize", () => {
     await loadWasm();
     sendSim();
     sendSound(false);
+    sendTuning();
     sendTagStyle();
     applyRestart();
     $("msg").textContent = "";

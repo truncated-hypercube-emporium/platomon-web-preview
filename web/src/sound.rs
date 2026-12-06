@@ -6,7 +6,7 @@
 //! for the halo size, a 2048-point FFT into 12 log bands, bass-weighted
 //! brightness, and per-solid bands along the frequency gradient.
 
-use platomon::audio::{Analyzer, Envelope, FFT_N, Pitch, SolidLevels, bass_weighted, frequency_gradient};
+use platomon::audio::{Analyzer, Envelope, FFT_N, Heard, Pitch, SolidLevels, SoundTuning, bass_weighted, frequency_gradient};
 use platomon::overlay::{HALO_SWINGS, Halo, halo_factor, halo_lum, halo_reach};
 use platomon::scene::Scene;
 
@@ -66,6 +66,11 @@ pub struct SoundHalo {
     pitch: Pitch,
     pub loud: f32,
     pub place: f32,
+    /// Sensitivity, gate and bass / mid / treble levels, applied before
+    /// anything follows the sound (as the screensaver's Inputs dialog).
+    pub tuning: SoundTuning,
+    /// The last update's tuned peak and bands, for the sound metrics.
+    heard: Option<Heard>,
 }
 
 impl Default for SoundHalo {
@@ -90,6 +95,8 @@ impl Default for SoundHalo {
             pitch: Pitch::default(),
             loud: 0.0,
             place: 0.5,
+            tuning: SoundTuning::default(),
+            heard: None,
         }
     }
 }
@@ -156,6 +163,7 @@ impl SoundHalo {
             self.last = None;
             self.factors.clear();
             self.colour_levels.clear();
+            self.heard = None;
             return None;
         }
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
@@ -173,8 +181,11 @@ impl SoundHalo {
             }
             self.peak = peak;
         }
-        let bands = self.analyzer.bands(&self.window, self.rate);
+        let raw_bands = self.analyzer.bands(&self.window, self.rate);
         let raw_peak = std::mem::take(&mut self.peak);
+        let heard = self.tuning.apply(raw_peak, &raw_bands);
+        self.heard = Some(heard);
+        let (raw_peak, bands) = (heard.peak.min(1.0), heard.bands);
         let bw = bass_weighted(&bands);
         self.meter = (raw_peak, bw);
         let size = self.size.update(raw_peak, dt);
@@ -201,6 +212,12 @@ impl SoundHalo {
     /// the values for `color_by = "sound"`.
     pub fn colour_levels(&self) -> &[f32] {
         &self.colour_levels
+    }
+
+    /// What the sound metrics hear: the last update's tuned peak and bands
+    /// (`None` when off).
+    pub fn heard(&self) -> Option<Heard> {
+        self.heard
     }
 
     pub fn last(&self) -> Option<Halo> {
